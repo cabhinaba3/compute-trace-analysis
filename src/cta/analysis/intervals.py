@@ -232,6 +232,8 @@ def innermost_range(
         -1 where no range contains it.
     """
     range_ids = np.full(len(query_ns), -1, dtype=np.int64)
+    if not len(thread_ranges.starts) or not len(query_ns):
+        return range_ids
     latest = np.searchsorted(thread_ranges.starts, query_ns, side="right") - 1
     has_latest = latest >= 0
     safe_latest = np.where(has_latest, latest, 0)

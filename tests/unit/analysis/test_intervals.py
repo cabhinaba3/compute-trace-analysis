@@ -8,6 +8,15 @@ from cta.analysis import _intervals
 from cta.analysis import intervals
 
 
+def test_innermost_range_without_thread_ranges() -> None:
+    ranges = intervals.build_thread_ranges([])
+    queries = np.array([100, 200], dtype=np.int64)
+    result = intervals.innermost_range(ranges, queries)
+    assert result.dtype == np.int64
+    assert result.tolist() == [-1, -1]
+    assert intervals.innermost_range(ranges, queries[:0]).tolist() == []
+
+
 def test_nesting_parents_match_a_plain_loop() -> None:
     rng = np.random.default_rng(3)
     starts = np.sort(rng.integers(0, 1000, size=500)).astype(np.int64)
