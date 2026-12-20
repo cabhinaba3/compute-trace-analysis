@@ -115,6 +115,15 @@ def _parse_timestamps_to_seconds(raw_timestamps: list[Any]) -> np.ndarray:
     return (values - values[0]) * seconds_per_unit
 
 
+def _memory_value(raw: Any) -> float | None:
+    """Keeps missing memory readings distinct from a measured zero."""
+    try:
+        value = float(raw)
+    except (ValueError, TypeError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def _sensor_value(raw: Any) -> float:
     """Treat unavailable readings such as OFF as zero."""
     try:
@@ -166,9 +175,9 @@ def _samples_frame(records: list[dict[str, Any]], device: int) -> pl.DataFrame:
     num_samples = len(records)
     cpu_util_pct = np.zeros(num_samples, dtype=np.float64)
     gpu_util_pct = np.zeros(num_samples, dtype=np.float64)
-    gpu_mem_mb = np.zeros(num_samples, dtype=np.float64)
-    ram_mb = np.zeros(num_samples, dtype=np.float64)
-    swap_mb = np.zeros(num_samples, dtype=np.float64)
+    gpu_mem_mb: list[float | None] = []
+    ram_mb: list[float | None] = []
+    swap_mb: list[float | None] = []
     gpu_temp_c = np.zeros(num_samples, dtype=np.float64)
     power_total_w = np.zeros(num_samples, dtype=np.float64)
     power_gpu_w = np.zeros(num_samples, dtype=np.float64)
@@ -184,12 +193,25 @@ def _samples_frame(records: list[dict[str, Any]], device: int) -> pl.DataFrame:
             cpu_util_pct[i] = sum(core_utils) / len(core_utils)
         gpu_util = record.get("GPU", record.get("gpu_utilization", 0.0))
         gpu_util_pct[i] = _sensor_value(gpu_util)
-        gpu_mem = record.get("gpu_memory_usage", record.get("GPU_MEM", 0.0))
-        gpu_mem_mb[i] = _sensor_value(gpu_mem)
-        ram = record.get("RAM", record.get("ram_usage", 0.0))
-        ram_mb[i] = _sensor_value(ram)
-        swap = record.get("SWAP", record.get("swap_memory_usage", 0.0))
-        swap_mb[i] = _sensor_value(swap)
+        gpu_mem_mb.append(
+            _memory_value(record.get("gpu_memory_usage", record.get("GPU_MEM")))
+        )
+        ram = _memory_value(record.get("RAM", record.get("ram_usage")))
+        swap = _memory_value(
+            record.get("SWAP", record.get("swap_memory_usage"))
+        )
+        # Native jtop.stats uses fractions. CTA converts both fields to MB,
+        # so even a sub-MB swap reading is valid alongside RAM in MB.
+        fractional = "RAM" in record and ram is not None and ram <= 1
+        ram_mb.append(None if fractional else ram)
+        swap_mb.append(
+            None
+            if fractional
+            and "SWAP" in record
+            and swap is not None
+            and swap <= 1
+            else swap
+        )
         gpu_temp = record.get(
             "Temp gpu", record.get("Temp GPU", record.get("Temp tj", 0.0))
         )
@@ -217,7 +239,7 @@ def _samples_frame(records: list[dict[str, Any]], device: int) -> pl.DataFrame:
     )
 
 
-@plugins.register_adapter("jtop", version="1.4")
+@plugins.register_adapter("jtop", version="1.5")
 class JtopAdapter:
     """Reads jtop JSON telemetry exports into a ``samples`` table.
 
@@ -227,7 +249,7 @@ class JtopAdapter:
     """
 
     format_name = "jtop"
-    version = "1.4"
+    version = "1.5"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file looks like a jtop JSON export.
