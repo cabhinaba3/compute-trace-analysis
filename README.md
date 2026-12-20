@@ -4,6 +4,8 @@ CTA analyses and compares performance traces from distributed AI/HPC runs, GPU p
 
 Supported inputs: Chakra `.et` / host `.json`, GOAL `.goal` / `.bin`, Nsight Systems (`.sqlite`, `.nsys-rep`), PyTorch Kineto (`.json`, `.json.gz`), Nsight Compute (`.csv`, `.ncu-rep`), TensorRT `trtexec` JSON, Jetson `jtop` JSON, and JAX/XProf (`.trace.json.gz`, `.xplane.pb`, `.pftrace`). Run `cta list` to see every registered trace format, comparison aspect, export format and plot kind, plugins included.
 
+For Jetson memory metrics, export `RAM` and `SWAP` in MB as the CTA jtop sidecar does. Native `jtop.stats` exports fractions without totals. A `RAM` reading between 0 and 1 inclusive identifies these samples. CTA leaves fractional readings and missing GPU memory values blank and reports memory peaks only when MB measurements are available.
+
 ## Install
 
 Linux or macOS with Python 3.12 or newer and a standard C compiler.

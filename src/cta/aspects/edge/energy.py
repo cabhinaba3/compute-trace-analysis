@@ -146,12 +146,10 @@ class EnergyAspect(plugins.Aspect):
                 metric_values["mean_cpu_util_pct"].append(
                     float(np.mean(samples["cpu_util_pct"].to_numpy()))
                 )
-                metric_values["peak_gpu_mem_mb"].append(
-                    float(np.max(samples["gpu_mem_mb"].to_numpy()))
-                )
-                metric_values["peak_ram_mb"].append(
-                    float(np.max(samples["ram_mb"].to_numpy()))
-                )
+                for column in ("gpu_mem_mb", "ram_mb"):
+                    peak = samples[column].max()
+                    if isinstance(peak, (int, float)):
+                        metric_values[f"peak_{column}"].append(float(peak))
                 metric_values["max_gpu_temp_c"].append(
                     float(np.max(samples["gpu_temp_c"].to_numpy()))
                 )

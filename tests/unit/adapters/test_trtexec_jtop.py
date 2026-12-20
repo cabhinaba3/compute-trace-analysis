@@ -7,6 +7,7 @@ multi-core boards and boards without a temperature sensor.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import Any
 
@@ -184,3 +185,36 @@ def test_jtop_gated_sensors_and_late_cores() -> None:
     assert samples["elapsed_s"].to_list() == [0, 2, 2]
     assert samples["cumulative_energy_j"].to_list() == [0, 10, 10]
     assert samples["power_gpu_w"].to_list() == [0, 0, 0]
+
+
+def test_jtop_fractional_memory_is_not_megabytes(
+    tmp_path: pathlib.Path,
+) -> None:
+    records = [
+        {"time": i, "RAM": ram, "SWAP": 0.03, "Power TOT": 7000, "GPU": 55}
+        for i, ram in enumerate((0.42, 1.0))
+    ]
+    path = tmp_path / "jtop.json"
+    path.write_text(json.dumps(records), encoding="utf-8")
+    report = cta.analyze(path, cache_dir=tmp_path / "cache")
+    energy = _summary_by_metric(report, "energy")
+    assert "peak_ram_mb" not in energy
+    assert "peak_gpu_mem_mb" not in energy
+    assert energy["total_energy_j"]["jtop"] == pytest.approx(7.0)
+
+    samples = jtop_reader._samples_frame(records, device=0)
+    assert samples["ram_mb"].null_count() == 2
+    assert samples["swap_mb"].null_count() == 2
+
+
+def test_jtop_mb_samples_keep_small_swap_and_measured_zero() -> None:
+    samples = jtop_reader._samples_frame(
+        [
+            {"RAM": 4096, "SWAP": 0.5, "GPU_MEM": 0},
+            {"RAM": 8192, "SWAP": 0},
+        ],
+        device=0,
+    )
+    assert samples["ram_mb"].to_list() == [4096, 8192]
+    assert samples["swap_mb"].to_list() == [0.5, 0]
+    assert samples["gpu_mem_mb"].to_list() == [0, None]
