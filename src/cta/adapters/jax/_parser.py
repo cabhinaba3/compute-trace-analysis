@@ -106,10 +106,11 @@ def _is_copy_str(text: str) -> bool:
 
 @functools.lru_cache(maxsize=8192)
 def _classify_op(name: str, hlo_op_raw: str) -> int:
-    if _is_comm_str(name) or (hlo_op_raw and _is_comm_str(hlo_op_raw)):
-        return 1
+    # XLA can attribute a host-to-device copy to a collective HLO.
     if _is_copy_str(name):
         return 2
+    if _is_comm_str(name) or (hlo_op_raw and _is_comm_str(hlo_op_raw)):
+        return 1
     return 0
 
 
@@ -202,7 +203,7 @@ def _build_derived_op_columns(
 
     is_comm = (comm_lut[op_name] | comm_lut[op_hlo_op]).astype(bool)
     is_copy = copy_lut[op_name].astype(bool)
-    op_category = np.where(is_comm, 1, np.where(is_copy, 2, 0)).astype(np.int8)
+    op_category = np.where(is_copy, 2, np.where(is_comm, 1, 0)).astype(np.int8)
     op_bytes = bytes_lut[op_det]
 
     # Map unique (arg_name, tf_op, mod) triples to (scope_str, scope_path_str).

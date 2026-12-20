@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- JAX now counts copies and memory sets attributed to collective HLOs as memory transfers. Previously these events could appear as extra collectives in network metrics. The adapter version is now 2.2 to refresh cached traces. (#81)
+
 - The Arrow string exporter now checks its offsets before handing them to Polars. Before, offsets that went backwards, started below zero or ran past the end of the bytes were passed through as they were, and Polars read outside the buffer and crashed. A `uint64` end above `INT64_MAX` wrapped round to a negative offset in the same way. These offsets now raise `ValueError`. Read-only NumPy arrays are accepted, and a failed export no longer leaks memory (#15).
 
 - A sidecar's raw files are now staged next to the primary profiler's, not inside them. Before, a primary that searches its raw directory picked up the sidecar's files too, so `cta profile chakra --sidecar jtop` crashed when it read `jtop_samples.json` as a Chakra trace. With `--keep-raw` the sidecar's files still end up in `<out_dir>/raw/sidecar/` (#13).
