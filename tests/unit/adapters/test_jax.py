@@ -215,6 +215,22 @@ def test_annotated_steps_devices_categories_and_scope(
     assert set(net["op"].to_list()) == {"allreduce"}
 
 
+def test_collective_hlo_does_not_turn_copies_into_network_ops(
+    tmp_path: pathlib.Path,
+) -> None:
+    events = _trace_events(has_step_annotations=True, devices=1, steps=1)
+    for i, name in enumerate(("MemcpyH2D", "Memset", "fusion.2")):
+        event = _device_op(0, name, 250 + i * 10, 5, 0)
+        event["args"]["hlo_op"] = "all-reduce.6"
+        events.append(event)
+    trace = _write_trace(tmp_path / "copies.trace.json.gz", events)
+    tables = _ingest(trace, tmp_path / "o")
+    categories = dict(tables["kernels"].select("name", "category").rows())
+    assert categories["MemcpyH2D"] == categories["Memset"] == "memcpy"
+    assert categories["fusion.2"] == "comm"
+    assert tables["network_ops"]["op"].to_list() == ["allreduce"] * 2
+
+
 def test_derived_xprof_lines_do_not_double_count(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -521,7 +537,9 @@ def test_real_gpu_traces_two_h200(tmp_path: pathlib.Path) -> None:
     with pytest.warns(RuntimeWarning, match="StepTraceAnnotation"):
         plain = ingest_profile_dir(REAL_JAX_DIR / "plain")
     assert plain["steps"].height == 9
-    assert plain["network_ops"].height == 114
+    assert plain["network_ops"].height == 18
+    assert set(plain["network_ops"]["api"].to_list()) == {"nccl"}
+    assert set(plain["network_ops"]["op"].to_list()) == {"allreduce"}
 
     # Native .xplane.pb reading requires no xprof package and matches JSON
     # across all five tables.
