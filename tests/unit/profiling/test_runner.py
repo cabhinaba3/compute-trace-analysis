@@ -9,11 +9,33 @@ import sys
 import pytest
 
 import cta
+from cta.profiling import _inproc_runner
 from cta.profiling import base
 from cta.profiling.profilers import chakra as chakra_prof
 from tests._fixtures import chakra as chakra_fixture
 
 _JTOP_OPTIONS = {"interval_s": 0.01, "sampler": lambda: {"GPU": 50.0}}
+
+
+@pytest.mark.parametrize(
+    "exe",
+    [
+        "python.exe",
+        r"C:\Program Files\Python312\PYTHON.EXE",
+        r"C:\Python312\python3.12.exe",
+        "/usr/local/bin/python3.12",
+    ],
+)
+def test_split_python_target_preserves_interpreter_path(exe: str) -> None:
+    assert _inproc_runner.split_python_target(
+        [exe, "-u", "-m", "work", "arg"]
+    ) == (exe, ["-u"], ["-m", "work", "arg"])
+
+
+@pytest.mark.parametrize("exe", ["pythonw.exe", "python.exe.bak"])
+def test_split_python_target_rejects_other_executable_names(exe: str) -> None:
+    with pytest.raises(ValueError, match="is not a Python interpreter"):
+        _inproc_runner.split_python_target([exe, "-m", "work"])
 
 
 class _FakeObserver:

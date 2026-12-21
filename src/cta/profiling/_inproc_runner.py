@@ -27,7 +27,7 @@ _FLAGS_WITH_VALUE = ("-W", "-X", "--check-hash-based-pycs")
 
 def is_python_executable(exe: str) -> bool:
     """Returns whether ``exe`` names a Python interpreter."""
-    stem = pathlib.Path(exe).name.lower()
+    stem = pathlib.PureWindowsPath(exe).name.lower().removesuffix(".exe")
     return stem == "python" or stem.startswith("python3")
 
 

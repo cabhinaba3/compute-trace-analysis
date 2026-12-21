@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In-process profilers now accept Windows Python paths such as `C:\Python312\python.exe`, which were previously rejected as non-Python commands (#43).
+
 - The overlap report now includes GPU kernels that finish after the CPU step that launched them. Before, a busy GPU could appear completely idle when its work started after the last selected step ended (#34).
 
 - Network wait skew now matches collective calls across devices even when they share a rank. When the group size is missing, bus bandwidth counts distinct (rank, device) pairs seen in collectives within each API and group. This assumes every observed endpoint participates. Without group identifiers, separate replica groups can inflate bandwidth and mix unrelated calls in wait skew. Before, an eight-device allreduce on one rank used a factor of 1 instead of 1.75 and reported no wait skew (#19).
