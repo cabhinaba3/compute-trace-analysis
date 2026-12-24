@@ -348,3 +348,129 @@ def test_dag_cycle_warns() -> None:
     edges = pl.DataFrame({"rank": [0, 0], "src_id": [1, 2], "dst_id": [2, 1]})
     with pytest.warns(RuntimeWarning, match="cycle"):
         dag.solve_distributed_dag(nodes, edges)
+
+
+@pytest.mark.parametrize("command", ["inspect", "verify-equivalence"])
+def test_missing_trace_has_clean_error(
+    tmp_path: pathlib.Path, command: str
+) -> None:
+    missing = str(tmp_path / "absent")
+    paths = [missing] if command == "inspect" else [missing, missing]
+    result = cli_runner.invoke(cli_app.app, [command, *paths])
+    assert result.exit_code == 2, result.exception
+    assert "absent" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["analyze", "compare"])
+def test_invalid_format_is_rejected_before_analysis(
+    chakra_pair: ChakraPair,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from cta import api
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Analysis ran despite an invalid format")
+
+    monkeypatch.setattr(api, command, unexpected)
+    baseline, candidate, cache = chakra_pair
+    paths = [str(baseline)]
+    if command == "compare":
+        paths.append(str(candidate))
+    result = cli_runner.invoke(
+        cli_app.app,
+        [command, *paths, "--format", "xml", "--cache-dir", str(cache)],
+    )
+    assert result.exit_code == 2
+    assert "Unknown --format" in result.output
+
+
+@pytest.mark.parametrize("command", ["analyze", "compare"])
+def test_export_import_failure_has_clean_error(
+    chakra_pair: ChakraPair,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from cta import models
+
+    def missing_viz(*args: Any, **kwargs: Any) -> None:
+        raise ImportError("Install matplotlib to export figures")
+
+    monkeypatch.setattr(models.Report, "export", missing_viz)
+    baseline, candidate, cache = chakra_pair
+    paths = [str(baseline)]
+    if command == "compare":
+        paths.append(str(candidate))
+    result = cli_runner.invoke(
+        cli_app.app,
+        [
+            command,
+            *paths,
+            "--format",
+            "json",
+            "--cache-dir",
+            str(cache),
+            "--out-dir",
+            str(tmp_path),
+            "--export",
+            "pdf",
+        ],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "Install matplotlib" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_plot_manifest_cache_selection(
+    tmp_path: pathlib.Path, override: bool
+) -> None:
+    chakra.write_run(tmp_path / "a", world_size=2, compute_us=500)
+    chakra.write_run(tmp_path / "b", world_size=2, compute_us=800)
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(
+        "groups:\n"
+        "  - {id: a, path: a}\n"
+        "  - {id: b, path: b}\n"
+        "config:\n"
+        "  cache_dir: manifest-cache\n"
+    )
+    args = [
+        "plot",
+        "--manifest",
+        str(manifest),
+        "--kind",
+        "skew",
+        "-o",
+        str(tmp_path / "figures"),
+    ]
+    if override:
+        args += ["--cache-dir", str(tmp_path / "cli-cache")]
+    result = cli_runner.invoke(cli_app.app, args)
+    assert result.exit_code == 0, result.output
+    expected = "cli-cache" if override else "manifest-cache"
+    unexpected = "manifest-cache" if override else "cli-cache"
+    assert list((tmp_path / expected).rglob("*.parquet"))
+    assert not (tmp_path / unexpected).exists()
+
+
+def test_plot_runtime_failure_has_clean_error(
+    chakra_pair: ChakraPair,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cta import api
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("Unable to read trace")
+
+    monkeypatch.setattr(api, "analyze", fail)
+    baseline, _, cache = chakra_pair
+    result = cli_runner.invoke(
+        cli_app.app,
+        ["plot", str(baseline), "--cache-dir", str(cache), "-o", str(tmp_path)],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "Unable to read trace" in result.stderr

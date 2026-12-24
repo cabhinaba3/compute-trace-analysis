@@ -38,13 +38,17 @@ def verify_equivalence_command(
     """
     from cta.aspects.distributed import equivalence
 
-    verdict = equivalence.verify_chakra_goal_equivalence(
-        chakra_trace,
-        goal_schedule,
-        collective_algorithm=collective_algorithm,
-        rel_tol=rel_tol,
-        cache_dir=cache_dir,
-    )
+    try:
+        verdict = equivalence.verify_chakra_goal_equivalence(
+            chakra_trace,
+            goal_schedule,
+            collective_algorithm=collective_algorithm,
+            rel_tol=rel_tol,
+            cache_dir=cache_dir,
+        )
+    except (ValueError, FileNotFoundError, RuntimeError, ImportError) as exc:
+        output.print_error(exc)
+        raise typer.Exit(code=2) from exc
     checks_table = table.Table(title="Chakra-ET <-> GOAL Equivalence Check")
     for column in ("check", "expected", "observed", "rel_error", "passed"):
         checks_table.add_column(

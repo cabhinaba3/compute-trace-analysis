@@ -146,6 +146,7 @@ def compare_command(
     from cta import gating
     from cta.ingest import manifest as ingest_manifest
 
+    output.check_output_format(output_format)
     output.check_export_formats(out_dir, export)
     try:
         gates = gating.parse_gate_spec(gate)
@@ -205,13 +206,13 @@ def compare_command(
                 cache_dir=cache_dir or pathlib.Path(".cta_cache"),
                 labels=output.split_comma_separated(labels),
             )
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        output.emit_report(report, output_format, out_dir, export)
+    except (ValueError, FileNotFoundError, RuntimeError, ImportError) as exc:
         # For example an unknown gate metric, no common formats or
         # inapplicable aspects.
         output.print_error(exc)
         raise typer.Exit(code=2) from exc
 
-    output.emit_report(report, output_format, out_dir, export)
     if report.violations:
         raise typer.Exit(code=2)
 

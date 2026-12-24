@@ -22,7 +22,11 @@ def inspect_command(
     """Shows the detected formats, the world size and the table schemas."""
     from cta import api
 
-    info = api.inspect_trace(source, cache_dir=cache_dir)
+    try:
+        info = api.inspect_trace(source, cache_dir=cache_dir)
+    except (ValueError, FileNotFoundError, RuntimeError, ImportError) as exc:
+        output.print_error(exc)
+        raise typer.Exit(code=2) from exc
     output.console.print(pretty.Pretty(info))
 
 
