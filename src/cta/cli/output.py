@@ -70,6 +70,14 @@ def split_comma_separated_ints(value: str | None) -> list[int]:
     return [int(item) for item in split_comma_separated(value) or []]
 
 
+def check_output_format(output_format: str) -> None:
+    """Rejects an unknown stdout format before analysis runs."""
+    if output_format not in ("rich", "json"):
+        raise typer.BadParameter(
+            f"Unknown --format '{output_format}' (expected 'rich' or 'json')."
+        )
+
+
 def check_export_formats(out_dir: pathlib.Path | None, export: str) -> None:
     """Exits with an error if ``--export`` names an unknown format.
 
@@ -117,10 +125,7 @@ def emit_report(
     from cta.export import serialize
     from cta.export import terminal
 
-    if output_format not in ("rich", "json"):
-        raise typer.BadParameter(
-            f"Unknown --format '{output_format}' (expected 'rich' or 'json')."
-        )
+    check_output_format(output_format)
     status_console = err_console if output_format == "json" else console
     if output_format == "json":
         typer.echo(serialize.report_to_json(report))

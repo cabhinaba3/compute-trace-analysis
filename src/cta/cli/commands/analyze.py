@@ -102,6 +102,7 @@ def analyze_command(
     """Analyses one trace, a glob, or a directory holding a run bundle."""
     from cta import api
 
+    output.check_output_format(output_format)
     output.check_export_formats(out_dir, export)
     try:
         report = api.analyze(
@@ -117,10 +118,10 @@ def analyze_command(
             cache_dir=cache_dir,
             label=label,
         )
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        output.emit_report(report, output_format, out_dir, export)
+    except (ValueError, FileNotFoundError, RuntimeError, ImportError) as exc:
         output.print_error(exc)
         raise typer.Exit(code=2) from exc
-    output.emit_report(report, output_format, out_dir, export)
 
 
 def register(app: typer.Typer) -> None:
