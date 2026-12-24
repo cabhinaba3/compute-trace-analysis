@@ -7,6 +7,53 @@ import polars as pl
 from cta.analysis import alignment
 
 
+def test_normalize_signature_preserves_anonymous_namespace_kernels() -> None:
+    vectorized = alignment.normalize_signature(
+        "void at::native::(anonymous namespace)::"
+        "vectorized_elementwise_kernel<4, std::array<int, 2>>(int, float*)"
+    )
+    reduce = alignment.normalize_signature(
+        "void at::native::(anonymous namespace)::"
+        "reduce_kernel<128, std::pair<int, float>>(int, float*)"
+    )
+
+    assert (
+        vectorized
+        == "at::native::(anonymous namespace)::vectorized_elementwise_kernel"
+    )
+    assert reduce == "at::native::(anonymous namespace)::reduce_kernel"
+    assert vectorized != reduce
+
+
+def test_normalize_signature_strips_nested_templates_and_parameters() -> None:
+    signature = alignment.normalize_signature(
+        "void compute::kernel<std::pair<int, std::vector<float>>>("
+        "std::function<void(int)>, int)"
+    )
+
+    assert signature == "compute::kernel"
+
+
+def test_enrich_ops_df_keeps_anonymous_namespace_kernels_distinct() -> None:
+    ops = pl.DataFrame(
+        {
+            "name": [
+                "void at::native::(anonymous namespace)::"
+                "vectorized_elementwise_kernel<4>(int, float*)",
+                "void at::native::(anonymous namespace)::"
+                "reduce_kernel<128, float>(int, float*)",
+            ]
+        }
+    )
+
+    enriched = alignment.enrich_ops_df(ops)
+
+    assert enriched["canonical_name"].to_list() == [
+        "at::native::(anonymous namespace)::vectorized_elementwise_kernel",
+        "at::native::(anonymous namespace)::reduce_kernel",
+    ]
+
+
 def test_enrich_ops_df_matches_op_family_expr() -> None:
     sample_names = [
         "ncclKernel_AllReduce_RING",
