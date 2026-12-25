@@ -655,7 +655,7 @@ def _rows_from_wide_csv(
 # Adapter.
 
 
-@plugins.register_adapter("ncu", version="2.2")
+@plugins.register_adapter("ncu", version="2.3")
 class NcuAdapter:
     """Reads Nsight Compute reports and CSV exports into per-kernel metrics.
 
@@ -665,7 +665,7 @@ class NcuAdapter:
     """
 
     format_name = "ncu"
-    version = "2.2"
+    version = "2.3"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file is an Nsight Compute report or CSV export.
