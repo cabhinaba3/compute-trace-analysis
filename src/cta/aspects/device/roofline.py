@@ -236,11 +236,12 @@ class RooflineAspect(plugins.Aspect):
                 if metric_values["weighted_dram_pct"]
                 else 0.0
             )
-            total_pct = (sm_pct + dram_pct) or 1.0
-            scalars[group.label] = {
-                "share_Compute": sm_pct / total_pct,
-                "share_Memory-BW": dram_pct / total_pct,
-            }
+            total_pct = sm_pct + dram_pct
+            if total_pct > 0:
+                scalars[group.label] = {
+                    "share_Compute": sm_pct / total_pct,
+                    "share_Memory-BW": dram_pct / total_pct,
+                }
 
             if group_kernels:
                 roofline = _roofline_table(pl.concat(group_kernels))

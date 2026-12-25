@@ -11,14 +11,30 @@ def _extract_shares(
     """Collects a group's ``share_<category>`` scalars from all aspects.
 
     Returns:
-        Category -> time share. A later aspect overrides an earlier one.
+        Category -> time share. Roofline splits the compute portion of
+        the overlap timeline when both are available.
     """
     shares: dict[str, float] = {}
+    timeline: dict[str, float] = {}
+    roofline: dict[str, float] = {}
     for result in aspects.values():
         scalars = result.scalars.get(group_label, {})
-        for name, value in scalars.items():
-            if name.startswith("share_"):
-                shares[name.removeprefix("share_")] = float(value)
+        categories = {
+            name.removeprefix("share_"): float(value)
+            for name, value in scalars.items()
+            if name.startswith("share_")
+        }
+        shares.update(categories)
+        if result.name == "overlap":
+            timeline = categories
+        elif result.name == "roofline":
+            roofline = categories
+
+    if "Compute" in timeline and {"Compute", "Memory-BW"} <= roofline.keys():
+        shares.update(timeline)
+        compute = timeline["Compute"]
+        shares["Compute"] = compute * roofline["Compute"]
+        shares["Memory-BW"] = compute * roofline["Memory-BW"]
     return shares
 
 
@@ -44,7 +60,7 @@ def _classify_regime(shares: dict[str, float]) -> str:
         if category not in ("Thermal-Throttle", "Rank-Skew")
     }
     if not core_shares:
-        return max(shares.items(), key=lambda item: item[1])[0]
+        return "Balanced"
     dominant, dominant_share = max(
         core_shares.items(), key=lambda item: item[1]
     )
