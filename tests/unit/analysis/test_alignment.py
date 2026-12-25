@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import polars as pl
+import pytest
 
 from cta.analysis import alignment
 
@@ -23,6 +24,30 @@ def test_normalize_signature_preserves_anonymous_namespace_kernels() -> None:
     )
     assert reduce == "at::native::(anonymous namespace)::reduce_kernel"
     assert vectorized != reduce
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        (
+            "void (anonymous namespace)::kernel<int>(int)",
+            "(anonymous namespace)::kernel",
+        ),
+        (
+            "void a::(anonymous namespace)::b::(anonymous namespace)::kernel"
+            "<int>((anonymous namespace)::Params*)",
+            "a::(anonymous namespace)::b::(anonymous namespace)::kernel",
+        ),
+        (
+            "void a::kernel((anonymous namespace)::Params*)",
+            "a::kernel",
+        ),
+    ],
+)
+def test_normalize_signature_skips_every_anonymous_namespace(
+    name: str, expected: str
+) -> None:
+    assert alignment.normalize_signature(name) == expected
 
 
 def test_normalize_signature_strips_nested_templates_and_parameters() -> None:
