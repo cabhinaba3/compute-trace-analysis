@@ -73,6 +73,8 @@ def betainc(a: float, b: float, x: float) -> float:
 
 def student_t_sf_two_sided(t_abs: float, df: float) -> float:
     """Two-sided survival function ``P(|T| >= t_abs)`` for Student-t."""
+    if math.isnan(t_abs) or math.isnan(df):
+        return math.nan
     if not math.isfinite(t_abs) or df <= 0.0:
         return 0.0 if math.isinf(t_abs) else 1.0
     if t_abs == 0.0:
@@ -83,7 +85,7 @@ def student_t_sf_two_sided(t_abs: float, df: float) -> float:
 
 def student_t_ppf(q: float, df: float) -> float:
     """Quantile (inverse CDF) of Student's t-distribution at ``q`` in (0, 1)."""
-    if q <= 0.0 or q >= 1.0 or df <= 0.0:
+    if not (0.0 < q < 1.0 and df > 0.0):
         raise ValueError("student_t_ppf requires 0 < q < 1 and df > 0")
     if q == 0.5:
         return 0.0
@@ -173,6 +175,8 @@ def mannwhitneyu_pvalue(x: np.ndarray, y: np.ndarray) -> float:
     if n1 == 0 or n2 == 0:
         return 1.0
     combined = np.concatenate([x, y])
+    if np.isnan(combined).any():
+        return math.nan
     ranks, ties = _rankdata_average(combined)
     r1 = float(np.sum(ranks[:n1]))
     u1 = r1 - 0.5 * n1 * (n1 + 1)
@@ -216,6 +220,8 @@ def kendall_tau_pvalue(x: np.ndarray, y: np.ndarray) -> float:
     """Two-sided p-value for Kendall's tau-b rank correlation."""
     xv = np.asarray(x, dtype=np.float64)
     yv = np.asarray(y, dtype=np.float64)
+    if np.isnan(xv).any() or np.isnan(yv).any():
+        return math.nan
     n = len(xv)
     if n < 2:
         return 1.0

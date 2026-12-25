@@ -46,7 +46,8 @@ def _hypothesis_stats(
         ``(Welch t-test p, Mann-Whitney U p, Cohen's d, significant)``,
         where significant means the Welch p is below ``alpha``. All None
         and False with fewer than two trials per side. When neither side
-        varies, both p-values are 1 (equal means, d = 0) or 0 (d = inf).
+        varies, Welch p is 1 for equal means and 0 otherwise. Cohen's d is
+        zero for equal means and signed infinity for unequal means.
     """
     if len(baseline_values) < 2 or len(candidate_values) < 2:
         return (None, None, None, False)
@@ -55,11 +56,6 @@ def _hypothesis_stats(
     candidate = np.asarray(candidate_values, dtype=np.float64)
     baseline_var = np.var(baseline, ddof=1)
     candidate_var = np.var(candidate, ddof=1)
-    if baseline_var == 0.0 and candidate_var == 0.0:
-        is_same = float(np.mean(baseline)) == float(np.mean(candidate))
-        p_value = 1.0 if is_same else 0.0
-        cohens_d = 0.0 if is_same else float("inf")
-        return (p_value, p_value, cohens_d, not is_same)
     welch_p = _stats_math.welch_ttest_pvalue(candidate, baseline)
     mannwhitney_p = _stats_math.mannwhitneyu_pvalue(candidate, baseline)
     pooled_sd = math.sqrt(
@@ -69,11 +65,13 @@ def _hypothesis_stats(
         )
         / (len(baseline) + len(candidate) - 2)
     )
-    cohens_d = (
-        float((np.mean(candidate) - np.mean(baseline)) / pooled_sd)
-        if pooled_sd > 0
-        else 0.0
-    )
+    difference = float(np.mean(candidate) - np.mean(baseline))
+    if pooled_sd > 0:
+        cohens_d = difference / pooled_sd
+    elif pooled_sd == 0 and difference != 0:
+        cohens_d = math.copysign(math.inf, difference)
+    else:
+        cohens_d = 0.0
     p_welch = float(welch_p) if not math.isnan(welch_p) else 1.0
     p_mannwhitney = (
         float(mannwhitney_p) if not math.isnan(mannwhitney_p) else 1.0
