@@ -353,10 +353,10 @@ GOLDEN: dict[str, str] = {
         "10cf4be74d883a1f34a74c8c74c60293320e222c78e66c9e0616e52fb9adee00"
     ),
     "large": (
-        "c2f16d9eee731fecb0a9816b3501c210b5e34e9249fdd69888bed411583855ec"
+        "7275fbb4693255aa303b5b42306c77ea3a9039ac550250e378cd4f3f2fa7c0cf"
     ),
     "large_info_first": (
-        "d688290d7f5dc95367d23a79ef9a0d05b41efade00b956eca0c223fda7be030f"
+        "081c8ab909d42c435badd0bd74ac6c28c7693157c7b33caf1c0944e16fff7382"
     ),
 }
 

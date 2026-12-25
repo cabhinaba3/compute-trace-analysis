@@ -84,6 +84,12 @@ def normalize_signature(name: str) -> str:
         previous = signature
         signature = _TEMPLATE_RE.sub("", signature)
     paren_index = signature.find("(")
+    while paren_index >= 0 and signature.startswith(
+        "(anonymous namespace)", paren_index
+    ):
+        paren_index = signature.find(
+            "(", paren_index + len("(anonymous namespace)")
+        )
     if paren_index > 0:
         signature = signature[:paren_index]
     return signature.strip()
