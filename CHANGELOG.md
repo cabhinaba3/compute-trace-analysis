@@ -4,7 +4,7 @@
 
 - `cta plot` only rejected an unknown `--format` when it saved the figure, after reading and analysing the whole trace. It now checks the format first. It also accepted Matplotlib formats that the help does not list, such as `gif` and `eps`; only `pdf`, `svg` and `png` are accepted now (#136).
 
-- Signature normalization could stop at the `(anonymous namespace)` component of a demangled C++/CUDA kernel name, collapsing distinct kernels. It now removes the later parameter list and preserves the qualified kernel name (#27).
+- Signature normalization could stop at the `(anonymous namespace)` component of a demangled C++/CUDA kernel name, collapsing distinct kernels. It now removes the later parameter list and preserves the qualified kernel name. The kineto adapter's version is now 2.13, nsys's 2.12, jax's 2.4 and ncu's 2.3, so traces are ingested again once (#27).
 
 - `cta profile tensorrt` used to add `--separateProfileRun` even on TensorRT 11, where separate profiling is always enabled and the flag is deprecated. CTA now omits the flag only when the selected `trtexec` help marks it deprecated or lists `--exportProfile` without it. If the help probe fails or is inconclusive, the flag is retained to preserve timing exports on older versions and let the capture report startup errors normally (#124).
 
