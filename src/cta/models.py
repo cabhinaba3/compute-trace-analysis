@@ -77,13 +77,13 @@ class TrialGroup:
         return set.intersection(*(t.formats for t in self.trials))
 
 
-@dataclasses.dataclass(slots=True, frozen=True)
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
 class CostInputs:
     """The price and run size that the cost of a regression is based on.
 
     Attributes:
         cost_per_gpu_hour: Price of one GPU for one hour.
-        gpus: Number of GPUs the workload runs on.
+        gpus: Number of GPUs the workload runs on. 64.0 is stored as 64.
         hours_per_month: Hours the workload runs per month, counted per GPU.
         currency: Label put before amounts of money. Nothing is converted.
     """
@@ -111,6 +111,7 @@ class CostInputs:
                 )
         if self.gpus != int(self.gpus):
             raise ValueError(f"gpus must be a whole number, got {self.gpus}")
+        object.__setattr__(self, "gpus", int(self.gpus))
         if not isinstance(self.currency, str):
             raise ValueError(f"currency must be text, got {self.currency!r}")
         if self.hours_per_month > _MAX_HOURS_PER_MONTH:

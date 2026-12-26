@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import math
 import pathlib
@@ -212,6 +213,12 @@ def test_invalid_inputs_are_rejected(
         dataclasses.replace(_INPUTS, **changes)
 
 
+def test_cost_inputs_are_given_by_name() -> None:
+    make_inputs: Callable[..., models.CostInputs] = models.CostInputs
+    with pytest.raises(TypeError, match="positional"):
+        make_inputs(2.5, 720, 64)
+
+
 _OPTIONS = {"cost_per_gpu_hour": 2.5, "gpus": 64, "hours_per_month": 720}
 
 
@@ -222,6 +229,12 @@ def test_options_that_are_not_given_make_no_inputs() -> None:
 
 def test_options_make_inputs() -> None:
     assert cost.inputs_from_options(_OPTIONS | {"currency": None}) == _INPUTS
+
+
+def test_gpus_are_stored_as_a_whole_number() -> None:
+    inputs = cost.inputs_from_options(_OPTIONS | {"gpus": 64.0})
+    assert inputs is not None
+    assert repr(inputs.gpus) == "64"
 
 
 def test_options_can_be_numbers_as_text() -> None:

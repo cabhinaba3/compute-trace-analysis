@@ -399,7 +399,9 @@ def test_failed_gates_carry_their_cost(slower_runs: pathlib.Path) -> None:
         *(slower_runs / f"{name}.json" for name in ("base", "slow", "slower")),
         gates={"mean_step_ms": 5.0, "p99_step_ms": 20.0},
         cache_dir=slower_runs / "cache",
-        cost=cta.CostInputs(2.5, gpus=64, hours_per_month=720),
+        cost=cta.CostInputs(
+            cost_per_gpu_hour=2.5, gpus=64, hours_per_month=720
+        ),
     )
     costs = [
         (v.metric, v.candidate, v.cost and round(v.cost.monthly_cost))
@@ -467,7 +469,9 @@ def test_options_replace_and_complete_the_manifest_cost(
         manifest_path,
         cost_options={"cost_per_gpu_hour": 2.5, "gpus": 8, "currency": None},
     )
-    assert config.cost == cta.CostInputs(2.5, gpus=8, hours_per_month=720)
+    assert config.cost == cta.CostInputs(
+        cost_per_gpu_hour=2.5, gpus=8, hours_per_month=720
+    )
 
     args = ["compare", f"--manifest={manifest_path}"]
     alone = cli_runner.invoke(cli_app.app, args)

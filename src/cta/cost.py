@@ -20,10 +20,9 @@ def _from_text(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     try:
-        number = float(value)
+        return float(value)
     except ValueError:
         return value
-    return int(number) if number.is_integer() else number
 
 
 def inputs_from_options(
