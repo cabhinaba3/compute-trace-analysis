@@ -37,6 +37,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "AspectResult": ("cta.models", "AspectResult"),
     "BottleneckShift": ("cta.models", "BottleneckShift"),
     "CostEstimate": ("cta.models", "CostEstimate"),
+    "CostInputs": ("cta.models", "CostInputs"),
     "EquivalenceVerdict": (
         "cta.aspects.distributed.equivalence",
         "EquivalenceVerdict",
@@ -75,6 +76,7 @@ __all__ = [
     "AspectResult",
     "BottleneckShift",
     "CostEstimate",
+    "CostInputs",
     "EquivalenceVerdict",
     "GateViolation",
     "ProfileCommandError",
@@ -110,6 +112,7 @@ if TYPE_CHECKING:
     from cta.models import AspectResult
     from cta.models import BottleneckShift
     from cta.models import CostEstimate
+    from cta.models import CostInputs
     from cta.models import GateViolation
     from cta.models import Report
     from cta.models import RunBundle

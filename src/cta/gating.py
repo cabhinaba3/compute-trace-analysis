@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import math
+from typing import NamedTuple
 
 import polars as pl
 
@@ -244,19 +245,38 @@ def _null_reason(
     return "its change is not a finite number"
 
 
+class _GateCell(NamedTuple):
+    """One gated value of a summary row.
+
+    ``regression_pct`` is the change in percent, with its sign flipped for
+    higher-is-better metrics so that a positive value is always worse. When
+    there is no change to check, it is None and ``reason`` says why.
+    """
+
+    aspect: str
+    metric: str
+    lower_is_better: bool
+    candidate: str | None = None
+    regression_pct: float | None = None
+    reason: str | None = None
+
+    @property
+    def where(self) -> str:
+        """The aspect and, if known, the candidate."""
+        if self.candidate is None:
+            return self.aspect
+        return f"{self.aspect}, {self.candidate}"
+
+
 def _gate_cells(
     aspects: dict[str, models.AspectResult],
     gates: dict[str, float],
     group_labels: Sequence[str] | None,
-) -> Iterator[tuple[str, str, str | None, float | None, str | None]]:
+) -> Iterator[_GateCell]:
     """Yields every gated value of every summary row.
 
-    Each item is ``(aspect, metric, candidate, regression, reason)``. The
-    regression is the change in percent, with its sign flipped for
-    higher-is-better metrics so that a positive value is always worse.
-    When there is no change to check, it is None and the reason says why;
-    a summary without any change column yields one such item per gated
-    row, with ``_NO_CHANGE_COLUMN`` as the reason.
+    A summary without any change column yields one cell per gated row, with
+    ``_NO_CHANGE_COLUMN`` as the reason.
     """
     for aspect_name, result in aspects.items():
         summary = result.summary
@@ -267,18 +287,20 @@ def _gate_cells(
             metric = str(row["metric"])
             if metric not in gates:
                 continue
+            cell = _GateCell(aspect_name, metric, _row_lower_is_better(row))
             if not delta_columns:
-                yield aspect_name, metric, None, None, _NO_CHANGE_COLUMN
+                yield cell._replace(reason=_NO_CHANGE_COLUMN)
                 continue
-            sign = 1.0 if _row_lower_is_better(row) else -1.0
+            sign = 1.0 if cell.lower_is_better else -1.0
             for candidate, column in delta_columns:
                 value = row[column]
                 if value is None or math.isnan(float(value)):
                     reason = _null_reason(row, column, value, group_labels)
-                    yield aspect_name, metric, candidate, None, reason
+                    yield cell._replace(candidate=candidate, reason=reason)
                 else:
-                    regression_pct = sign * float(value)
-                    yield aspect_name, metric, candidate, regression_pct, None
+                    yield cell._replace(
+                        candidate=candidate, regression_pct=sign * float(value)
+                    )
 
 
 def _unchecked_gates(
@@ -295,18 +317,12 @@ def _unchecked_gates(
     """
     checked: set[str] = set()
     unchecked: list[tuple[str, str, str]] = []
-    for aspect_name, metric, candidate, regression_pct, reason in _gate_cells(
-        aspects, gates, group_labels
-    ):
-        if regression_pct is not None:
-            checked.add(metric)
+    for cell in _gate_cells(aspects, gates, group_labels):
+        if cell.regression_pct is not None:
+            checked.add(cell.metric)
             continue
-        where = (
-            aspect_name if candidate is None else f"{aspect_name}, {candidate}"
-        )
-        unchecked.append(
-            (metric, f"'{metric}' ({where}): {reason}", reason or "")
-        )
+        description = f"'{cell.metric}' ({cell.where}): {cell.reason}"
+        unchecked.append((cell.metric, description, cell.reason or ""))
     return sorted(
         (metric, description)
         for metric, description, reason in unchecked
@@ -401,30 +417,26 @@ def evaluate_gates(
                 f"got {threshold_pct}"
             )
     violations: list[models.GateViolation] = []
-    for aspect_name, metric, candidate, regression_pct, _ in _gate_cells(
-        aspects, gates, group_labels
-    ):
-        if regression_pct is None:
+    for cell in _gate_cells(aspects, gates, group_labels):
+        if cell.regression_pct is None:
             continue
-        threshold_pct = gates[metric]
+        threshold_pct = gates[cell.metric]
         allowed_pct = abs(threshold_pct)
-        if regression_pct <= allowed_pct:
+        if cell.regression_pct <= allowed_pct:
             continue
-        where = (
-            aspect_name if candidate is None else f"{aspect_name}, {candidate}"
-        )
         violations.append(
             models.GateViolation(
-                metric=metric,
-                aspect=aspect_name,
-                observed_pct=regression_pct,
+                metric=cell.metric,
+                aspect=cell.aspect,
+                observed_pct=cell.regression_pct,
                 threshold_pct=threshold_pct,
                 message=(
-                    f"Gate failed on '{metric}' ({where}): regressed by "
-                    f"{regression_pct:.2f}%, more than the allowed "
-                    f"{allowed_pct:.2f}%"
+                    f"Gate failed on '{cell.metric}' ({cell.where}): "
+                    f"regressed by {cell.regression_pct:.2f}%, more than the "
+                    f"allowed {allowed_pct:.2f}%"
                 ),
-                candidate=candidate,
+                candidate=cell.candidate,
+                lower_is_better=cell.lower_is_better,
             )
         )
     return violations

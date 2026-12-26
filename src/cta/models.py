@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import dataclasses
+import math
 import pathlib
 from typing import Any, Literal
 
 import polars as pl
+
+_MAX_HOURS_PER_MONTH = 31 * 24
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
@@ -73,6 +76,42 @@ class TrialGroup:
         return set.intersection(*(t.formats for t in self.trials))
 
 
+@dataclasses.dataclass(slots=True, frozen=True)
+class CostInputs:
+    """The price and run size that the cost of a regression is based on.
+
+    Attributes:
+        cost_per_gpu_hour: Price of one GPU for one hour.
+        gpus: Number of GPUs the workload runs on.
+        hours_per_month: Hours the workload runs per month, counted per GPU.
+        currency: Label put before amounts of money. Nothing is converted.
+    """
+
+    cost_per_gpu_hour: float
+    gpus: int
+    hours_per_month: float
+    currency: str = "$"
+
+    def __post_init__(self) -> None:
+        """Checks the numbers.
+
+        Raises:
+            ValueError: A number is not finite and positive, or there are
+                more hours than a month has.
+        """
+        for name in ("cost_per_gpu_hour", "gpus", "hours_per_month"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(
+                    f"{name} must be a positive number, got {value}"
+                )
+        if self.hours_per_month > _MAX_HOURS_PER_MONTH:
+            raise ValueError(
+                "hours_per_month is counted per GPU and must be at most "
+                f"{_MAX_HOURS_PER_MONTH} (31 days), got {self.hours_per_month}"
+            )
+
+
 @dataclasses.dataclass(slots=True)
 class AnalysisConfig:
     """Options for one analysis or comparison run.
@@ -99,11 +138,8 @@ class AnalysisConfig:
             innermost scope; N >= 1 uses the N-th enclosing level, counted
             from the outermost.
         cache_dir: Directory of the Parquet ingest cache.
-        cost_per_gpu_hour: Price of one GPU for one hour. Failed gates get a
-            cost estimate when this, ``gpus`` and ``hours_per_month`` are set.
-        gpus: Number of GPUs the workload runs on.
-        hours_per_month: Hours the workload runs per month, per GPU.
-        currency: Label put before amounts of money. Nothing is converted.
+        cost: What to estimate the cost of failed gates from; None gives no
+            estimates.
     """
 
     aspects: tuple[str, ...] | None = None
@@ -119,10 +155,7 @@ class AnalysisConfig:
     cache_dir: pathlib.Path = dataclasses.field(
         default_factory=lambda: pathlib.Path(".cta_cache")
     )
-    cost_per_gpu_hour: float | None = None
-    gpus: int | None = None
-    hours_per_month: float | None = None
-    currency: str = "$"
+    cost: CostInputs | None = None
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
@@ -130,21 +163,15 @@ class CostEstimate:
     """What a regression costs if the same work simply takes longer.
 
     Attributes:
-        monthly_cost: Extra cost per month, in ``currency``.
+        monthly_cost: Extra cost per month.
         extra_time_pct: Extra run time in percent. For a rate it is more than
             the drop: 20% less throughput takes 25% more time.
-        cost_per_gpu_hour: Price of one GPU for one hour.
-        gpus: Number of GPUs.
-        hours_per_month: Hours per month, per GPU.
-        currency: Label of the amounts.
+        inputs: The price and run size it is based on.
     """
 
     monthly_cost: float
     extra_time_pct: float
-    cost_per_gpu_hour: float
-    gpus: int
-    hours_per_month: float
-    currency: str
+    inputs: CostInputs
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
@@ -163,7 +190,8 @@ class GateViolation:
         message: Human-readable description of the failure.
         candidate: Label of the candidate group that regressed; None when
             the labels were not known.
-        cost: Estimated cost of the regression; None without cost options or
+        lower_is_better: Direction of the metric; None when not known.
+        cost: Estimated cost of the regression; None without cost inputs or
             when the metric does not measure the run time.
     """
 
@@ -173,6 +201,7 @@ class GateViolation:
     threshold_pct: float
     message: str
     candidate: str | None = None
+    lower_is_better: bool | None = None
     cost: CostEstimate | None = None
 
 

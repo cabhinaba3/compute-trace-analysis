@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import pathlib
 from typing import Any
@@ -10,91 +11,102 @@ import polars as pl
 import pytest
 
 from cta import cost
+from cta import gating
 from cta import models
 from cta import plugins
+from cta.analysis import stats
+
+# The example of issue #59: $115,200 a month.
+_INPUTS = models.CostInputs(
+    cost_per_gpu_hour=2.5, gpus=64, hours_per_month=720.0
+)
 
 
-def _config(**overrides: Any) -> models.AnalysisConfig:
-    """Builds the config of issue #59: 64 GPUs x 720 h x $2.50."""
-    options: dict[str, Any] = {
-        "cost_per_gpu_hour": 2.5,
-        "gpus": 64,
-        "hours_per_month": 720.0,
-    }
-    return models.AnalysisConfig(**(options | overrides))
-
-
-def _violation(
-    metric: str, observed_pct: float, aspect: str = "latency"
-) -> models.GateViolation:
-    """Builds a failed 5% gate."""
-    return models.GateViolation(
-        metric=metric,
-        aspect=aspect,
-        observed_pct=observed_pct,
-        threshold_pct=5.0,
-        message="",
+def _failed_gates(
+    aspect: str,
+    metric: str,
+    means: list[float],
+    *,
+    lower_is_better: bool = True,
+) -> list[models.GateViolation]:
+    """Gates one metric of an aspect at 5%, with one mean per group."""
+    labels = [f"g{i}" for i in range(len(means))]
+    summary = stats.compare_scalar_metrics(
+        [(metric, "", lower_is_better)],
+        labels,
+        [{metric: [mean]} for mean in means],
     )
+    aspects = {aspect: models.AspectResult(aspect, aspect, summary)}
+    return gating.evaluate_gates(aspects, {metric: 5.0}, labels)
 
 
 @pytest.mark.parametrize(
-    ("metric", "observed_pct", "extra_time_pct", "monthly_cost"),
+    ("metric", "lower_is_better", "candidate", "extra_time_pct", "cost_usd"),
     [
-        ("mean_step_ms", 8.0, 8.0, 9_216.0),
-        ("mean_step_ms", 150.0, 150.0, 172_800.0),
-        ("throughput_per_s", 20.0, 25.0, 28_800.0),
-        ("throughput_per_s", 50.0, 100.0, 115_200.0),
+        ("mean_step_ms", True, 108.0, 8.0, 9_216.0),
+        ("mean_step_ms", True, 250.0, 150.0, 172_800.0),
+        ("throughput_per_s", False, 80.0, 25.0, 28_800.0),
+        ("throughput_per_s", False, 50.0, 100.0, 115_200.0),
     ],
 )
-def test_cost_follows_the_extra_run_time(
-    metric: str, observed_pct: float, extra_time_pct: float, monthly_cost: float
+def test_cost_of_a_failed_gate_follows_the_extra_run_time(
+    metric: str,
+    lower_is_better: bool,
+    candidate: float,
+    extra_time_pct: float,
+    cost_usd: float,
 ) -> None:
-    estimate = cost.estimate(_violation(metric, observed_pct), _config())
+    (violation,) = _failed_gates(
+        "latency", metric, [100.0, candidate], lower_is_better=lower_is_better
+    )
+    estimate = cost.estimate(violation, _INPUTS)
     assert estimate is not None
     assert estimate.extra_time_pct == pytest.approx(extra_time_pct)
-    assert estimate.monthly_cost == pytest.approx(monthly_cost)
+    assert estimate.monthly_cost == pytest.approx(cost_usd)
+    assert estimate.inputs == _INPUTS
 
 
-def test_estimate_carries_its_inputs() -> None:
-    estimate = cost.estimate(
-        _violation("mean_step_ms", 8.0), _config(currency="EUR")
+def test_every_candidate_has_its_own_cost() -> None:
+    violations = _failed_gates("latency", "mean_step_ms", [100.0, 110.0, 120.0])
+    estimates = [cost.estimate(v, _INPUTS) for v in violations]
+    assert [e.monthly_cost for e in estimates if e] == pytest.approx(
+        [11_520.0, 23_040.0]
     )
-    assert estimate is not None
-    assert estimate.cost_per_gpu_hour == 2.5
-    assert estimate.gpus == 64
-    assert estimate.hours_per_month == 720.0
-    assert estimate.currency == "EUR"
 
 
 def test_throughput_of_zero_has_no_estimate() -> None:
-    violation = _violation("throughput_per_s", 100.0)
-    assert cost.estimate(violation, _config()) is None
+    (violation,) = _failed_gates(
+        "latency", "throughput_per_s", [100.0, 0.0], lower_is_better=False
+    )
+    assert cost.estimate(violation, _INPUTS) is None
+
+
+def test_unknown_direction_has_no_estimate() -> None:
+    (violation,) = _failed_gates("latency", "mean_step_ms", [100.0, 108.0])
+    unknown = dataclasses.replace(violation, lower_is_better=None)
+    assert cost.estimate(unknown, _INPUTS) is None
 
 
 @pytest.mark.parametrize(
     ("aspect", "metric"),
     [
         ("latency", "p99_step_ms"),
-        ("latency", "median_step_ms"),
         ("overlap", "exposed_comm_ms"),
-        ("kernels", "total_kernel_ms"),
-        ("kernels", "mean_step_ms"),
-        ("critical_path", "critical_path_us"),
-        ("cpu", "total_cpu_ms"),
-        ("energy", "total_energy_j"),
-        ("network", "comm_time_ms|nccl"),
         ("no_such_aspect", "mean_step_ms"),
     ],
 )
-def test_metrics_that_are_not_run_time_have_no_estimate(
-    aspect: str, metric: str
-) -> None:
-    assert cost.estimate(_violation(metric, 8.0, aspect), _config()) is None
+def test_other_metrics_have_no_estimate(aspect: str, metric: str) -> None:
+    (violation,) = _failed_gates(aspect, metric, [100.0, 108.0])
+    assert cost.estimate(violation, _INPUTS) is None
 
 
-def test_no_estimate_without_cost_options() -> None:
-    violation = _violation("mean_step_ms", 8.0)
-    assert cost.estimate(violation, models.AnalysisConfig()) is None
+def test_only_latency_metrics_measure_the_run_time() -> None:
+    declared = {
+        name: aspect.run_time_metrics
+        for name, aspect in plugins.ASPECTS.items()
+        if getattr(aspect, "run_time_metrics", ())
+    }
+    assert declared == {"latency": ("mean_step_ms", "throughput_per_s")}
 
 
 class _PluginAspect:
@@ -113,43 +125,39 @@ class _PluginAspect:
 def test_plugin_aspects_declare_their_own_run_time_metrics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    violation = _violation("queries_per_s", 20.0, "zz_plugin")
     undeclared: Any = _PluginAspect()
     monkeypatch.setitem(plugins.ASPECTS._items, "zz_plugin", undeclared)
-    assert cost.estimate(violation, _config()) is None
+    (violation,) = _failed_gates("zz_plugin", "epoch_s", [100.0, 125.0])
+    assert cost.estimate(violation, _INPUTS) is None
 
     plugins.register_aspect(
         "zz_plugin",
         title="Plugin",
         required_formats=(),
-        run_time_metrics={"queries_per_s": "rate"},
+        run_time_metrics=("epoch_s",),
     )(_PluginAspect)
-    estimate = cost.estimate(violation, _config())
+    estimate = cost.estimate(violation, _INPUTS)
     assert estimate is not None
     assert estimate.monthly_cost == pytest.approx(28_800.0)
 
 
-def test_check_inputs_accepts_all_or_none() -> None:
-    cost.check_inputs(models.AnalysisConfig())
-    cost.check_inputs(_config())
-    cost.check_inputs(_config(hours_per_month=744.0))
+def test_a_full_31_day_month_is_accepted() -> None:
+    assert dataclasses.replace(_INPUTS, hours_per_month=744.0)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "message"),
+    ("field", "value", "message"),
     [
-        ({"gpus": None}, "missing: gpus"),
-        (
-            {"cost_per_gpu_hour": None, "hours_per_month": None},
-            "missing: cost_per_gpu_hour, hours_per_month",
-        ),
-        ({"cost_per_gpu_hour": 0.0}, "cost_per_gpu_hour must be a positive"),
-        ({"cost_per_gpu_hour": math.nan}, "cost_per_gpu_hour must be a"),
-        ({"gpus": -1}, "gpus must be a positive"),
-        ({"hours_per_month": math.inf}, "hours_per_month must be a positive"),
-        ({"hours_per_month": 46_080.0}, "counted per GPU and must be at most"),
+        ("cost_per_gpu_hour", 0.0, "cost_per_gpu_hour must be a positive"),
+        ("cost_per_gpu_hour", math.nan, "cost_per_gpu_hour must be a positive"),
+        ("gpus", -1, "gpus must be a positive"),
+        ("hours_per_month", math.inf, "hours_per_month must be a positive"),
+        ("hours_per_month", 46_080.0, "counted per GPU and must be at most"),
     ],
 )
-def test_check_inputs_rejects(overrides: dict[str, Any], message: str) -> None:
+def test_invalid_inputs_are_rejected(
+    field: str, value: float, message: str
+) -> None:
+    changes: dict[str, Any] = {field: value}
     with pytest.raises(ValueError, match=message):
-        cost.check_inputs(_config(**overrides))
+        dataclasses.replace(_INPUTS, **changes)
