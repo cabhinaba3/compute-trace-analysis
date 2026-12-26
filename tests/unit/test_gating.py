@@ -16,6 +16,7 @@ import pytest
 
 from cta import gating
 from cta import models
+from cta import plugins
 from cta.analysis import stats
 
 _ASPECTS_DIR = (
@@ -196,6 +197,19 @@ def test_fallback_names_match_declared_directions() -> None:
         if gating._higher_is_better(name) == lower_is_better
     )
     assert wrong == []
+
+
+def test_run_time_metrics_match_declared_directions() -> None:
+    declared = _declared_directions()
+    kinds = {
+        metric: kind
+        for aspect in plugins.ASPECTS.values()
+        for metric, kind in getattr(aspect, "run_time_metrics", {}).items()
+    }
+    assert kinds
+    assert {metric: declared[metric] for metric in kinds} == {
+        metric: kind == "time" for metric, kind in kinds.items()
+    }
 
 
 @pytest.mark.parametrize("labels", [["a"], ["a", "b"], ["a", "b", "c"]])

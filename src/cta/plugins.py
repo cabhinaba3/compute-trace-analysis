@@ -15,7 +15,7 @@ import difflib
 import importlib
 from importlib import metadata
 import pathlib
-from typing import Protocol, TYPE_CHECKING, TypeVar
+from typing import Literal, Protocol, TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     from cta import models
@@ -26,6 +26,9 @@ T = TypeVar("T")
 TAdapter = TypeVar("TAdapter", bound=type)
 TAspect = TypeVar("TAspect", bound=type)
 TProfiler = TypeVar("TProfiler", bound=type)
+
+# "time": the run takes longer as the metric rises. "rate": as it falls.
+RunTimeKind = Literal["time", "rate"]
 
 _entry_points_loaded = False
 
@@ -211,6 +214,8 @@ class Aspect(Protocol):
             ``required_formats`` rather than all of them.
         default_enabled: If False, the aspect only runs when requested
             explicitly via ``aspects=`` / ``--aspects``.
+        run_time_metrics: Metrics that measure the whole run's time per unit
+            of work; see ``register_aspect``.
     """
 
     name: str
@@ -220,6 +225,7 @@ class Aspect(Protocol):
     default_enabled: bool
     required_tables: tuple[str, ...]
     any_of_tables: bool
+    run_time_metrics: Mapping[str, RunTimeKind]
 
     def run(
         self,
@@ -355,6 +361,7 @@ def register_aspect(
     default_enabled: bool = True,
     required_tables: tuple[str, ...] = (),
     any_of_tables: bool = False,
+    run_time_metrics: Mapping[str, RunTimeKind] | None = None,
 ) -> Callable[[TAspect], TAspect]:
     """Returns a class decorator that registers a comparison aspect.
 
@@ -373,6 +380,11 @@ def register_aspect(
             traces.
         any_of_tables: If True, the aspect needs at least one of
             ``required_tables`` rather than all of them.
+        run_time_metrics: Metrics that a cost can be estimated from, as
+            ``"time"`` (per step or query) or ``"rate"`` (steps or queries
+            per second). List only those that cover the whole run: not the
+            time of a part of it, a percentile, or a total that grows with
+            the length of the capture.
 
     Returns:
         The decorator; it returns the class unchanged.
@@ -388,6 +400,7 @@ def register_aspect(
         instance.default_enabled = default_enabled
         instance.required_tables = required_tables
         instance.any_of_tables = any_of_tables
+        instance.run_time_metrics = dict(run_time_metrics or {})
         ASPECTS.register(name, instance)
         return cls
 

@@ -99,6 +99,11 @@ class AnalysisConfig:
             innermost scope; N >= 1 uses the N-th enclosing level, counted
             from the outermost.
         cache_dir: Directory of the Parquet ingest cache.
+        cost_per_gpu_hour: Price of one GPU for one hour. Failed gates get a
+            cost estimate when this, ``gpus`` and ``hours_per_month`` are set.
+        gpus: Number of GPUs the workload runs on.
+        hours_per_month: Hours the workload runs per month, per GPU.
+        currency: Label put before amounts of money. Nothing is converted.
     """
 
     aspects: tuple[str, ...] | None = None
@@ -114,6 +119,32 @@ class AnalysisConfig:
     cache_dir: pathlib.Path = dataclasses.field(
         default_factory=lambda: pathlib.Path(".cta_cache")
     )
+    cost_per_gpu_hour: float | None = None
+    gpus: int | None = None
+    hours_per_month: float | None = None
+    currency: str = "$"
+
+
+@dataclasses.dataclass(slots=True, frozen=True)
+class CostEstimate:
+    """What a regression costs if the same work simply takes longer.
+
+    Attributes:
+        monthly_cost: Extra cost per month, in ``currency``.
+        extra_time_pct: Extra run time in percent. For a rate it is more than
+            the drop: 20% less throughput takes 25% more time.
+        cost_per_gpu_hour: Price of one GPU for one hour.
+        gpus: Number of GPUs.
+        hours_per_month: Hours per month, per GPU.
+        currency: Label of the amounts.
+    """
+
+    monthly_cost: float
+    extra_time_pct: float
+    cost_per_gpu_hour: float
+    gpus: int
+    hours_per_month: float
+    currency: str
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
@@ -132,6 +163,8 @@ class GateViolation:
         message: Human-readable description of the failure.
         candidate: Label of the candidate group that regressed; None when
             the labels were not known.
+        cost: Estimated cost of the regression; None without cost options or
+            when the metric does not measure the run time.
     """
 
     metric: str
@@ -140,6 +173,7 @@ class GateViolation:
     threshold_pct: float
     message: str
     candidate: str | None = None
+    cost: CostEstimate | None = None
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
