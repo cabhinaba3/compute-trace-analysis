@@ -412,39 +412,79 @@ def test_failed_gates_carry_their_cost(slower_runs: pathlib.Path) -> None:
     ]
 
 
-def test_manifest_reads_the_cost_inputs(slower_runs: pathlib.Path) -> None:
-    manifest_path = slower_runs / "cost.yaml"
-    manifest_path.write_text(
-        "groups:\n"
-        "  - {id: base, path: base.json}\n"
-        "  - {id: slow, path: slow.json}\n"
-        "config:\n"
-        "  gates: {mean_step_ms: 5}\n"
-        "  cost:\n"
-        "    cost_per_gpu_hour: 2.50\n"
-        "    gpus: 64\n"
-        "    hours_per_month: 720\n"
-        "    currency:\n"
-    )
+_YAML_MANIFEST = """
+groups:
+  - {{id: base, path: base.json}}
+  - {{id: slow, path: slow.json}}
+config:
+  gates: {{mean_step_ms: 5}}
+  cost: {cost}
+"""
+
+_TOML_MANIFEST = """
+groups = [{id = "base", path = "base.json"}, {id = "slow", path = "slow.json"}]
+[config.gates]
+mean_step_ms = 5
+[config.cost]
+cost_per_gpu_hour = 2.5
+gpus = 64
+hours_per_month = 720
+"""
+
+
+@pytest.mark.parametrize(
+    ("suffix", "text"),
+    [
+        (
+            "yaml",
+            _YAML_MANIFEST.format(
+                cost="{cost_per_gpu_hour: 2.50, gpus: 64, "
+                "hours_per_month: 720, currency: null}"
+            ),
+        ),
+        ("toml", _TOML_MANIFEST),
+    ],
+)
+def test_manifest_cost_reaches_the_failed_gate(
+    slower_runs: pathlib.Path, suffix: str, text: str
+) -> None:
+    manifest_path = slower_runs / f"cost.{suffix}"
+    manifest_path.write_text(text)
     groups, config = cta.load_manifest(manifest_path)
-    assert config.cost == cta.CostInputs(2.5, gpus=64, hours_per_month=720)
     (violation,) = cta.run_comparison(groups, config).violations
     assert violation.cost is not None
     assert violation.cost.monthly_cost == pytest.approx(9_216)
 
-    overridden = cli_runner.invoke(
-        cli_app.app,
-        ["compare", f"--manifest={manifest_path}", "--hours-per-month=46080"],
-    )
-    assert overridden.exit_code == 2
-    assert "counted per GPU" in overridden.stderr
 
-
-def test_manifest_cost_must_be_a_mapping(slower_runs: pathlib.Path) -> None:
-    manifest_path = slower_runs / "number.yaml"
+def test_options_replace_and_complete_the_manifest_cost(
+    slower_runs: pathlib.Path,
+) -> None:
+    manifest_path = slower_runs / "partial.yaml"
     manifest_path.write_text(
-        "groups:\n  - {id: base, path: base.json}\nconfig:\n  cost: 2.5\n"
+        _YAML_MANIFEST.format(cost="{gpus: 64, hours_per_month: 720}")
     )
+    _, config = cta.load_manifest(
+        manifest_path,
+        cost_options={"cost_per_gpu_hour": 2.5, "gpus": 8, "currency": None},
+    )
+    assert config.cost == cta.CostInputs(2.5, gpus=8, hours_per_month=720)
+
+    args = ["compare", f"--manifest={manifest_path}"]
+    alone = cli_runner.invoke(cli_app.app, args)
+    assert "missing: cost_per_gpu_hour" in " ".join(alone.stderr.split())
+    completed = cli_runner.invoke(
+        cli_app.app, [*args, "--cost-per-gpu-hour=2.5"]
+    )
+    assert (completed.exit_code, completed.stderr) == (2, "")
+    assert "Gate failed" in completed.stdout
+
+
+@pytest.mark.parametrize("value", ["2.5", "[]", "false"])
+def test_manifest_cost_must_be_a_mapping(
+    slower_runs: pathlib.Path, value: str
+) -> None:
+    manifest_path = slower_runs / "no_mapping.yaml"
+    manifest_path.write_text(_YAML_MANIFEST.format(cost=value))
     with pytest.raises(ValueError, match="'cost' must be a mapping"):
         cta.load_manifest(manifest_path)
 
@@ -470,8 +510,7 @@ def test_cost_options_without_an_estimate_warn(
     )
     assert exit_code == 2
     assert len(json.loads(stdout)["violations"]) == 2
-    assert "No cost estimate for 'p99_step_ms' (latency)" in stderr
-    assert "mean_step_ms" not in stderr
+    assert "No cost estimate for 'p99_step_ms' (latency): " in stderr
 
     exit_code, _, stderr = _compare_slower(slower_runs, *_COST_ARGS)
     assert exit_code == 0

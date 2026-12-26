@@ -21,13 +21,8 @@ def _warn_about_missing_costs(report: models.Report) -> None:
         return
     if not report.config.gates:
         output.print_warning("The cost options have no effect without a gate.")
-    reasons = {
-        f"'{v.metric}' ({v.aspect})": cost.why_no_estimate(v)
-        for v in report.violations
-        if v.cost is None
-    }
-    for metric, reason in reasons.items():
-        output.print_warning(f"No cost estimate for {metric}: {reason}.")
+    for message in cost.missing_estimates(report):
+        output.print_warning(message)
 
 
 def compare_command(
@@ -226,7 +221,9 @@ def compare_command(
                     "[yellow]warning: positional traces are ignored when "
                     "--manifest is given.[/yellow]"
                 )
-            groups, config = ingest_manifest.load_manifest(manifest)
+            groups, config = ingest_manifest.load_manifest(
+                manifest, cost_options=cost_options
+            )
             # Options given on the command line override the manifest config.
             overrides = {
                 "aspects": tuple(output.split_comma_separated(aspects) or ())
@@ -245,7 +242,6 @@ def compare_command(
             for field_name, value in overrides.items():
                 if value is not None:
                     setattr(config, field_name, value)
-            config.cost = cost.inputs_from_options(cost_options, config.cost)
             config.gates.update(gates)
             config.allow_missing_gates = (
                 config.allow_missing_gates or allow_missing_gates

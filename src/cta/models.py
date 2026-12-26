@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import dataclasses
 import math
+import numbers
 import pathlib
 from typing import Any, Literal
 
@@ -93,18 +94,25 @@ class CostInputs:
     currency: str = "$"
 
     def __post_init__(self) -> None:
-        """Checks the numbers.
+        """Checks the values, which may come straight from a manifest.
 
         Raises:
-            ValueError: A number is not finite and positive, or there are
-                more hours than a month has.
+            ValueError: A value has the wrong type, a number is not finite
+                and positive, ``gpus`` is not whole, or there are more hours
+                than a month has.
         """
         for name in ("cost_per_gpu_hour", "gpus", "hours_per_month"):
             value = getattr(self, name)
-            if not (math.isfinite(value) and value > 0):
+            if isinstance(value, bool) or not isinstance(value, numbers.Real):
+                raise ValueError(f"{name} must be a number, got {value!r}")
+            if not (math.isfinite(value) and float(value) > 0):
                 raise ValueError(
                     f"{name} must be a positive number, got {value}"
                 )
+        if self.gpus != int(self.gpus):
+            raise ValueError(f"gpus must be a whole number, got {self.gpus}")
+        if not isinstance(self.currency, str):
+            raise ValueError(f"currency must be text, got {self.currency!r}")
         if self.hours_per_month > _MAX_HOURS_PER_MONTH:
             raise ValueError(
                 "hours_per_month is counted per GPU and must be at most "

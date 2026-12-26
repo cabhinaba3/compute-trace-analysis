@@ -79,13 +79,56 @@ def test_throughput_of_zero_has_no_estimate() -> None:
         "latency", "throughput_per_s", [100.0, 0.0], lower_is_better=False
     )
     assert cost.estimate(violation, _INPUTS) is None
-    assert "dropped to 0" in cost.why_no_estimate(violation)
 
 
 def test_unknown_direction_has_no_estimate() -> None:
     (violation,) = _failed_gates("latency", "mean_step_ms", [100.0, 108.0])
     unknown = dataclasses.replace(violation, lower_is_better=None)
     assert cost.estimate(unknown, _INPUTS) is None
+
+
+def _report(
+    aspects: tuple[str, ...], violations: list[models.GateViolation]
+) -> models.Report:
+    """Builds a report with estimates where there can be one."""
+    return models.Report(
+        mode="pair",
+        groups=(),
+        aspects={a: models.AspectResult(a, a, pl.DataFrame()) for a in aspects},
+        violations=[
+            dataclasses.replace(v, cost=cost.estimate(v, _INPUTS))
+            for v in violations
+        ],
+    )
+
+
+def test_missing_estimates_name_the_metrics_that_have_one() -> None:
+    violations = [
+        *_failed_gates("latency", "mean_step_ms", [1.0, 2.0]),
+        *_failed_gates("latency", "p99_step_ms", [1.0, 2.0, 3.0]),
+        *_failed_gates("overlap", "exposed_comm_ms", [1.0, 2.0]),
+    ]
+    assert cost.missing_estimates(_report(("latency",), violations)) == [
+        "No cost estimate for 'p99_step_ms' (latency), 'exposed_comm_ms' "
+        "(overlap): a cost needs a metric of the whole run's time. This report "
+        "has mean_step_ms, throughput_per_s."
+    ]
+
+
+def test_missing_estimates_without_any_run_time_metric() -> None:
+    violations = _failed_gates("critical_path", "critical_path_us", [1.0, 2.0])
+    (message,) = cost.missing_estimates(_report(("critical_path",), violations))
+    assert message.endswith("This report has none.")
+
+
+def test_missing_estimates_name_the_candidate_that_dropped_to_zero() -> None:
+    violations = _failed_gates(
+        "latency", "throughput_per_s", [100.0, 50.0, 0.0], lower_is_better=False
+    )
+    assert cost.missing_estimates(_report(("latency",), violations)) == [
+        "No cost estimate for 'throughput_per_s' (latency, g2): "
+        "it dropped to 0."
+    ]
 
 
 @pytest.mark.parametrize(
@@ -99,7 +142,6 @@ def test_unknown_direction_has_no_estimate() -> None:
 def test_other_metrics_have_no_estimate(aspect: str, metric: str) -> None:
     (violation,) = _failed_gates(aspect, metric, [100.0, 108.0])
     assert cost.estimate(violation, _INPUTS) is None
-    assert "not the run's average time" in cost.why_no_estimate(violation)
 
 
 def test_only_latency_metrics_measure_the_run_time() -> None:
@@ -153,12 +195,17 @@ def test_a_full_31_day_month_is_accepted() -> None:
         ("cost_per_gpu_hour", 0.0, "cost_per_gpu_hour must be a positive"),
         ("cost_per_gpu_hour", math.nan, "cost_per_gpu_hour must be a positive"),
         ("gpus", -1, "gpus must be a positive"),
+        ("gpus", 1.5, "gpus must be a whole number, got 1.5"),
+        ("gpus", True, "gpus must be a number, got True"),
+        ("gpus", "64", "gpus must be a number, got '64'"),
+        ("hours_per_month", [720], r"hours_per_month must be a number, got \["),
+        ("currency", 5, "currency must be text, got 5"),
         ("hours_per_month", math.inf, "hours_per_month must be a positive"),
         ("hours_per_month", 46_080.0, "counted per GPU and must be at most"),
     ],
 )
 def test_invalid_inputs_are_rejected(
-    field: str, value: float, message: str
+    field: str, value: object, message: str
 ) -> None:
     changes: dict[str, Any] = {field: value}
     with pytest.raises(ValueError, match=message):
@@ -173,18 +220,8 @@ def test_options_that_are_not_given_make_no_inputs() -> None:
     assert cost.inputs_from_options(dict.fromkeys(_OPTIONS)) is None
 
 
-def test_options_accept_numbers_as_text() -> None:
-    as_text = {name: str(value) for name, value in _OPTIONS.items()}
-    assert cost.inputs_from_options(as_text) == _INPUTS
-    assert cost.inputs_from_options(_OPTIONS) == _INPUTS
-
-
-def test_options_replace_the_defaults_one_by_one() -> None:
-    options = {"gpus": 8, "hours_per_month": None, "currency": "EUR"}
-    assert cost.inputs_from_options(options, _INPUTS) == dataclasses.replace(
-        _INPUTS, gpus=8, currency="EUR"
-    )
-    assert cost.inputs_from_options({}, _INPUTS) == _INPUTS
+def test_options_make_inputs() -> None:
+    assert cost.inputs_from_options(_OPTIONS | {"currency": None}) == _INPUTS
 
 
 @pytest.mark.parametrize(
@@ -192,16 +229,15 @@ def test_options_replace_the_defaults_one_by_one() -> None:
     [
         ({"gpus": 64}, "missing: cost_per_gpu_hour, hours_per_month"),
         ({"currency": "EUR"}, "missing: cost_per_gpu_hour, gpus, hours_per"),
-        (_OPTIONS | {"gpus": 1.5}, "gpus must be a whole number, got 1.5"),
-        (_OPTIONS | {"gpus": 0}, "gpus must be a positive number"),
         (
             _OPTIONS | {"gpu_hours_per_month": 720},
             r"Unknown cost option\(s\): gpu_hours_per_month",
         ),
+        ({1: 2}, r"Unknown cost option\(s\): 1"),
     ],
 )
-def test_invalid_options_are_rejected(
-    options: dict[str, Any], message: str
+def test_unknown_and_missing_options_are_rejected(
+    options: dict[Any, Any], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
         cost.inputs_from_options(options)
