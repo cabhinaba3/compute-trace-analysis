@@ -15,13 +15,25 @@ from cta import models
 from cta import plugins
 
 
+def _from_text(value: Any) -> Any:
+    """Returns the number in a text such as ``"64"``, else the value itself."""
+    if not isinstance(value, str):
+        return value
+    try:
+        number = float(value)
+    except ValueError:
+        return value
+    return int(number) if number.is_integer() else number
+
+
 def inputs_from_options(
     options: Mapping[str, Any],
 ) -> models.CostInputs | None:
     """Builds the cost inputs from command-line options or manifest keys.
 
     Args:
-        options: ``CostInputs`` fields by name; None means not given.
+        options: ``CostInputs`` fields by name; None means not given. The
+            numbers can be text, such as a quoted number in a manifest.
 
     Returns:
         The inputs; None when nothing is given.
@@ -47,6 +59,7 @@ def inputs_from_options(
             f"A cost estimate needs {', '.join(required)}; "
             f"missing: {', '.join(missing)}"
         )
+    given |= {name: _from_text(given[name]) for name in required}
     return models.CostInputs(**given)
 
 

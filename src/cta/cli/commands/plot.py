@@ -193,7 +193,9 @@ def plot_command(
 
     try:
         if manifest is not None:
-            groups, config = ingest_manifest.load_manifest(manifest)
+            groups, config = ingest_manifest.load_manifest(
+                manifest, read_cost=False
+            )
             report = engine.run_comparison(groups, config)
         elif traces:
             if len(traces) == 1:

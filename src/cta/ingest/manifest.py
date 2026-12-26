@@ -47,10 +47,33 @@ def _trial_path(base_dir: pathlib.Path, trial_spec: Any) -> pathlib.Path:
     return pathlib.Path(glob.escape(str(base_dir))) / spec_text
 
 
+def _cost_inputs(
+    section: Any, options: Mapping[str, Any]
+) -> models.CostInputs | None:
+    """Merges ``config.cost`` with options that take precedence over it.
+
+    Raises:
+        ValueError: ``section`` is not a mapping, or the merged values are
+            incomplete or invalid.
+    """
+    if section is None:
+        section = {}
+    if not isinstance(section, dict):
+        raise ValueError(
+            "Manifest 'cost' must be a mapping with cost_per_gpu_hour, gpus "
+            f"and hours_per_month, got {section!r}"
+        )
+    given = {
+        name: value for name, value in options.items() if value is not None
+    }
+    return cost.inputs_from_options(section | given)
+
+
 def load_manifest(
     path: str | pathlib.Path,
     *,
     cost_options: Mapping[str, Any] | None = None,
+    read_cost: bool = True,
 ) -> tuple[tuple[models.TrialGroup, ...], models.AnalysisConfig]:
     """Loads a manifest that lists the groups to compare and the options.
 
@@ -64,6 +87,8 @@ def load_manifest(
         path: The manifest file.
         cost_options: ``CostInputs`` fields that replace or complete those
             under ``config.cost``; None means not given.
+        read_cost: If False, ``config.cost`` is ignored, for callers that
+            show no costs.
 
     Returns:
         The trial groups, in manifest order, and the compare config.
@@ -126,19 +151,11 @@ def load_manifest(
         for metric, threshold in config_section.get("gates", {}).items()
     }
     cache_dir = base_dir / config_section.get("cache_dir", ".cta_cache")
-    cost_section = config_section.get("cost")
-    if cost_section is None:
-        cost_section = {}
-    if not isinstance(cost_section, dict):
-        raise ValueError(
-            "Manifest 'cost' must be a mapping with cost_per_gpu_hour, gpus "
-            f"and hours_per_month, got {cost_section!r}"
-        )
-    cost_section |= {
-        name: value
-        for name, value in (cost_options or {}).items()
-        if value is not None
-    }
+    cost_inputs = (
+        _cost_inputs(config_section.get("cost"), cost_options or {})
+        if read_cost
+        else None
+    )
 
     config = models.AnalysisConfig(
         aspects=aspects,
@@ -156,6 +173,6 @@ def load_manifest(
         devices=_optional_int_tuple(config_section, "devices"),
         scope_depth=_optional_int(config_section, "scope_depth"),
         cache_dir=cache_dir,
-        cost=cost.inputs_from_options(cost_section),
+        cost=cost_inputs,
     )
     return tuple(groups), config

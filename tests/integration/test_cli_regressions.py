@@ -439,7 +439,7 @@ hours_per_month = 720
             "yaml",
             _YAML_MANIFEST.format(
                 cost="{cost_per_gpu_hour: 2.50, gpus: 64, "
-                "hours_per_month: 720, currency: null}"
+                "hours_per_month: '720', currency: null}"
             ),
         ),
         ("toml", _TOML_MANIFEST),
@@ -487,6 +487,20 @@ def test_manifest_cost_must_be_a_mapping(
     manifest_path.write_text(_YAML_MANIFEST.format(cost=value))
     with pytest.raises(ValueError, match="'cost' must be a mapping"):
         cta.load_manifest(manifest_path)
+
+
+@pytest.mark.parametrize("cost", ["{gpus: 64}", "{gpus: many}", "2.5"])
+def test_plot_ignores_the_cost_of_a_manifest(
+    slower_runs: pathlib.Path, tmp_path: pathlib.Path, cost: str
+) -> None:
+    manifest_path = slower_runs / "plot.yaml"
+    manifest_path.write_text(_YAML_MANIFEST.format(cost=cost))
+    args = [f"--manifest={manifest_path}", "--kind=breakdown", "--format=svg"]
+    result = cli_runner.invoke(
+        cli_app.app, ["plot", *args, f"--out-dir={tmp_path}"]
+    )
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("*.svg"))
 
 
 def test_incomplete_cost_options_are_an_error(

@@ -224,6 +224,14 @@ def test_options_make_inputs() -> None:
     assert cost.inputs_from_options(_OPTIONS | {"currency": None}) == _INPUTS
 
 
+def test_options_can_be_numbers_as_text() -> None:
+    options = {"cost_per_gpu_hour": "2.50", "gpus": "64"}
+    options |= {"hours_per_month": "7.2e2", "currency": "5"}
+    inputs = cost.inputs_from_options(options)
+    assert inputs == dataclasses.replace(_INPUTS, currency="5")
+    assert isinstance(inputs.gpus, int)
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -234,9 +242,12 @@ def test_options_make_inputs() -> None:
             r"Unknown cost option\(s\): gpu_hours_per_month",
         ),
         ({1: 2}, r"Unknown cost option\(s\): 1"),
+        (_OPTIONS | {"gpus": "many"}, "gpus must be a number, got 'many'"),
+        (_OPTIONS | {"gpus": "1.5"}, "gpus must be a whole number, got 1.5"),
+        (_OPTIONS | {"gpus": "nan"}, "gpus must be a positive number"),
     ],
 )
-def test_unknown_and_missing_options_are_rejected(
+def test_unknown_missing_and_invalid_options_are_rejected(
     options: dict[Any, Any], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
