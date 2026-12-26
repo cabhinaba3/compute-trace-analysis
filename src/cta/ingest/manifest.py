@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from cta import cost
 from cta import models
 from cta.ingest import discovery
 
@@ -65,8 +66,9 @@ def load_manifest(
     Raises:
         FileNotFoundError: A trial path does not exist or its glob matches
             no file.
-        ValueError: The manifest has no top-level ``groups`` list, or a
-            group has neither ``path`` nor ``trials``.
+        ValueError: The manifest has no top-level ``groups`` list, a group
+            has neither ``path`` nor ``trials``, or ``config.cost`` is
+            incomplete or invalid.
     """
     manifest_path = pathlib.Path(path).resolve()
     base_dir = manifest_path.parent
@@ -119,6 +121,12 @@ def load_manifest(
         for metric, threshold in config_section.get("gates", {}).items()
     }
     cache_dir = base_dir / config_section.get("cache_dir", ".cta_cache")
+    cost_options = config_section.get("cost") or {}
+    if not isinstance(cost_options, dict):
+        raise ValueError(
+            "Manifest 'cost' must be a mapping with cost_per_gpu_hour, gpus "
+            f"and hours_per_month, got {cost_options!r}"
+        )
 
     config = models.AnalysisConfig(
         aspects=aspects,
@@ -136,5 +144,6 @@ def load_manifest(
         devices=_optional_int_tuple(config_section, "devices"),
         scope_depth=_optional_int(config_section, "scope_depth"),
         cache_dir=cache_dir,
+        cost=cost.inputs_from_options(cost_options),
     )
     return tuple(groups), config

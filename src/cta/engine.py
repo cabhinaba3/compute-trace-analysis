@@ -9,10 +9,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from concurrent import futures
 import contextvars
+import dataclasses
 import os
 import pathlib
 from typing import Literal
 
+from cta import cost
 from cta import diagnosis
 from cta import gating
 from cta import models
@@ -310,6 +312,11 @@ def run_comparison(
                 "to ignore."
             )
         violations = gating.evaluate_gates(results, config.gates, labels)
+    if config.cost is not None:
+        violations = [
+            dataclasses.replace(v, cost=cost.estimate(v, config.cost))
+            for v in violations
+        ]
     return models.Report(
         mode=mode,
         groups=group_tuple,

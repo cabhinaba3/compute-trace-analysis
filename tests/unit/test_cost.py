@@ -79,6 +79,7 @@ def test_throughput_of_zero_has_no_estimate() -> None:
         "latency", "throughput_per_s", [100.0, 0.0], lower_is_better=False
     )
     assert cost.estimate(violation, _INPUTS) is None
+    assert "dropped to 0" in cost.why_no_estimate(violation)
 
 
 def test_unknown_direction_has_no_estimate() -> None:
@@ -98,6 +99,7 @@ def test_unknown_direction_has_no_estimate() -> None:
 def test_other_metrics_have_no_estimate(aspect: str, metric: str) -> None:
     (violation,) = _failed_gates(aspect, metric, [100.0, 108.0])
     assert cost.estimate(violation, _INPUTS) is None
+    assert "not the run's average time" in cost.why_no_estimate(violation)
 
 
 def test_only_latency_metrics_measure_the_run_time() -> None:
@@ -161,3 +163,45 @@ def test_invalid_inputs_are_rejected(
     changes: dict[str, Any] = {field: value}
     with pytest.raises(ValueError, match=message):
         dataclasses.replace(_INPUTS, **changes)
+
+
+_OPTIONS = {"cost_per_gpu_hour": 2.5, "gpus": 64, "hours_per_month": 720}
+
+
+def test_options_that_are_not_given_make_no_inputs() -> None:
+    assert cost.inputs_from_options({}) is None
+    assert cost.inputs_from_options(dict.fromkeys(_OPTIONS)) is None
+
+
+def test_options_accept_numbers_as_text() -> None:
+    as_text = {name: str(value) for name, value in _OPTIONS.items()}
+    assert cost.inputs_from_options(as_text) == _INPUTS
+    assert cost.inputs_from_options(_OPTIONS) == _INPUTS
+
+
+def test_options_replace_the_defaults_one_by_one() -> None:
+    options = {"gpus": 8, "hours_per_month": None, "currency": "EUR"}
+    assert cost.inputs_from_options(options, _INPUTS) == dataclasses.replace(
+        _INPUTS, gpus=8, currency="EUR"
+    )
+    assert cost.inputs_from_options({}, _INPUTS) == _INPUTS
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"gpus": 64}, "missing: cost_per_gpu_hour, hours_per_month"),
+        ({"currency": "EUR"}, "missing: cost_per_gpu_hour, gpus, hours_per"),
+        (_OPTIONS | {"gpus": 1.5}, "gpus must be a whole number, got 1.5"),
+        (_OPTIONS | {"gpus": 0}, "gpus must be a positive number"),
+        (
+            _OPTIONS | {"gpu_hours_per_month": 720},
+            r"Unknown cost option\(s\): gpu_hours_per_month",
+        ),
+    ],
+)
+def test_invalid_options_are_rejected(
+    options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        cost.inputs_from_options(options)

@@ -35,6 +35,7 @@ def _config(
     cache_dir: str | pathlib.Path,
     gates: dict[str, float] | None = None,
     allow_missing_gates: bool = False,
+    cost: models.CostInputs | None = None,
 ) -> models.AnalysisConfig:
     """Builds the config; empty sequences mean "all", like None."""
     return models.AnalysisConfig(
@@ -49,6 +50,7 @@ def _config(
         ranks=tuple(ranks) if ranks else None,
         devices=tuple(devices) if devices else None,
         cache_dir=pathlib.Path(cache_dir),
+        cost=cost,
     )
 
 
@@ -147,6 +149,7 @@ def compare(
     devices: Sequence[int] | None = None,
     cache_dir: str | pathlib.Path = ".cta_cache",
     labels: Sequence[str] | None = None,
+    cost: models.CostInputs | None = None,
 ) -> models.Report:
     """Compares a baseline with one or more candidates.
 
@@ -176,6 +179,9 @@ def compare(
         cache_dir: Directory of the Parquet ingest cache.
         labels: Labels for the inputs, in order; inputs past the end of
             the list keep their default label.
+        cost: Price and run size to estimate the monthly cost of failed gates
+            from. ``GateViolation.cost`` holds the estimate; it is None for a
+            metric that does not measure the run time.
 
     Returns:
         The report, in ``"pair"`` or ``"multi"`` mode.
@@ -205,6 +211,7 @@ def compare(
         ranks=ranks,
         devices=devices,
         cache_dir=cache_dir,
+        cost=cost,
     )
     return engine.run_comparison(_with_distinct_labels(groups), config)
 

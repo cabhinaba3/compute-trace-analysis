@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import pathlib
-from typing import Annotated
+from typing import Annotated, TYPE_CHECKING
 
 import typer
 
 from cta.cli import output
+
+if TYPE_CHECKING:
+    from cta import models
+
+
+def _warn_about_missing_costs(report: models.Report) -> None:
+    """Warns about cost options that gave no estimate."""
+    from cta import cost
+
+    if report.config is None or report.config.cost is None:
+        return
+    if not report.config.gates:
+        output.print_warning("The cost options have no effect without a gate.")
+    reasons = {
+        f"'{v.metric}' ({v.aspect})": cost.why_no_estimate(v)
+        for v in report.violations
+        if v.cost is None
+    }
+    for metric, reason in reasons.items():
+        output.print_warning(f"No cost estimate for {metric}: {reason}.")
 
 
 def compare_command(
@@ -65,6 +85,47 @@ def compare_command(
             ),
         ),
     ] = False,
+    cost_per_gpu_hour: Annotated[
+        float | None,
+        typer.Option(
+            "--cost-per-gpu-hour",
+            help=(
+                "Price of one GPU for one hour. With --gpus and "
+                "--hours-per-month, estimates what a failed gate costs per "
+                "month (overrides manifest)."
+            ),
+        ),
+    ] = None,
+    gpus: Annotated[
+        int | None,
+        typer.Option(
+            "--gpus",
+            help=(
+                "Number of GPUs the workload runs on, for the cost estimate "
+                "(overrides manifest)."
+            ),
+        ),
+    ] = None,
+    hours_per_month: Annotated[
+        float | None,
+        typer.Option(
+            "--hours-per-month",
+            help=(
+                "Hours the workload runs per month, counted per GPU: 720 for "
+                "all of a 30-day month (overrides manifest)."
+            ),
+        ),
+    ] = None,
+    currency: Annotated[
+        str | None,
+        typer.Option(
+            "--currency",
+            help=(
+                "Label for the cost estimate, e.g. EUR; nothing is converted "
+                "(default $; overrides manifest)."
+            ),
+        ),
+    ] = None,
     collective_algorithm: Annotated[
         str | None,
         typer.Option(
@@ -142,6 +203,7 @@ def compare_command(
 ) -> None:
     """Compares two traces or bundles (baseline and candidate), or N of them."""
     from cta import api
+    from cta import cost
     from cta import engine
     from cta import gating
     from cta.ingest import manifest as ingest_manifest
@@ -151,6 +213,12 @@ def compare_command(
         gates = gating.parse_gate_spec(gate)
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--gate") from exc
+    cost_options = {
+        "cost_per_gpu_hour": cost_per_gpu_hour,
+        "gpus": gpus,
+        "hours_per_month": hours_per_month,
+        "currency": currency,
+    }
     try:
         if manifest is not None:
             if traces:
@@ -177,6 +245,7 @@ def compare_command(
             for field_name, value in overrides.items():
                 if value is not None:
                     setattr(config, field_name, value)
+            config.cost = cost.inputs_from_options(cost_options, config.cost)
             config.gates.update(gates)
             config.allow_missing_gates = (
                 config.allow_missing_gates or allow_missing_gates
@@ -204,6 +273,7 @@ def compare_command(
                 devices=output.split_comma_separated_ints(devices),
                 cache_dir=cache_dir or pathlib.Path(".cta_cache"),
                 labels=output.split_comma_separated(labels),
+                cost=cost.inputs_from_options(cost_options),
             )
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
         # For example an unknown gate metric, no common formats or
@@ -212,6 +282,7 @@ def compare_command(
         raise typer.Exit(code=2) from exc
 
     output.emit_report(report, output_format, out_dir, export)
+    _warn_about_missing_costs(report)
     if report.violations:
         raise typer.Exit(code=2)
 

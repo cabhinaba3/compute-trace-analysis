@@ -19,6 +19,7 @@ import cta
 from cta import gating
 from cta.cli import app as cli_app
 from tests._fixtures import chakra
+from tests._fixtures import trtexec
 
 cli_runner = testing.CliRunner()
 
@@ -348,3 +349,137 @@ def test_dag_cycle_warns() -> None:
     edges = pl.DataFrame({"rank": [0, 0], "src_id": [1, 2], "dst_id": [2, 1]})
     with pytest.warns(RuntimeWarning, match="cycle"):
         dag.solve_distributed_dag(nodes, edges)
+
+
+@pytest.fixture(scope="module")
+def slower_runs(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """Writes runs with steps of 2.4 ms, 8% more and 25% more.
+
+    Args:
+        tmp_path_factory: Pytest's factory for module-scoped temp dirs.
+
+    Returns:
+        A directory with ``base``, ``slow`` and ``slower`` timing files.
+    """
+    root = tmp_path_factory.mktemp("slower")
+    for name, compute_ms in (("base", 2.0), ("slow", 2.192), ("slower", 2.6)):
+        trtexec.write_timing(root / f"{name}.json", compute_ms=compute_ms)
+    return root
+
+
+_COST_ARGS = [
+    "--cost-per-gpu-hour=2.5",
+    "--gpus=64",
+    "--hours-per-month=720",
+]
+
+
+def _compare_slower(root: pathlib.Path, *args: str) -> tuple[int, str, str]:
+    """Runs ``cta compare`` on base and slow.
+
+    Returns:
+        The exit code, stdout, and stderr on one line without styles.
+    """
+    result = cli_runner.invoke(
+        cli_app.app,
+        [
+            "compare",
+            str(root / "base.json"),
+            str(root / "slow.json"),
+            f"--cache-dir={root / 'cache'}",
+            *args,
+        ],
+    )
+    stderr = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+    return result.exit_code, result.stdout, " ".join(stderr.split())
+
+
+def test_failed_gates_carry_their_cost(slower_runs: pathlib.Path) -> None:
+    report = cta.compare(
+        *(slower_runs / f"{name}.json" for name in ("base", "slow", "slower")),
+        gates={"mean_step_ms": 5.0, "p99_step_ms": 20.0},
+        cache_dir=slower_runs / "cache",
+        cost=cta.CostInputs(2.5, gpus=64, hours_per_month=720),
+    )
+    costs = [
+        (v.metric, v.candidate, v.cost and round(v.cost.monthly_cost))
+        for v in report.violations
+    ]
+    assert costs == [
+        ("mean_step_ms", "slow", 9_216),
+        ("mean_step_ms", "slower", 28_800),
+        ("p99_step_ms", "slower", None),
+    ]
+
+
+def test_manifest_reads_the_cost_inputs(slower_runs: pathlib.Path) -> None:
+    manifest_path = slower_runs / "cost.yaml"
+    manifest_path.write_text(
+        "groups:\n"
+        "  - {id: base, path: base.json}\n"
+        "  - {id: slow, path: slow.json}\n"
+        "config:\n"
+        "  gates: {mean_step_ms: 5}\n"
+        "  cost:\n"
+        "    cost_per_gpu_hour: 2.50\n"
+        "    gpus: 64\n"
+        "    hours_per_month: 720\n"
+        "    currency:\n"
+    )
+    groups, config = cta.load_manifest(manifest_path)
+    assert config.cost == cta.CostInputs(2.5, gpus=64, hours_per_month=720)
+    (violation,) = cta.run_comparison(groups, config).violations
+    assert violation.cost is not None
+    assert violation.cost.monthly_cost == pytest.approx(9_216)
+
+    overridden = cli_runner.invoke(
+        cli_app.app,
+        ["compare", f"--manifest={manifest_path}", "--hours-per-month=46080"],
+    )
+    assert overridden.exit_code == 2
+    assert "counted per GPU" in overridden.stderr
+
+
+def test_manifest_cost_must_be_a_mapping(slower_runs: pathlib.Path) -> None:
+    manifest_path = slower_runs / "number.yaml"
+    manifest_path.write_text(
+        "groups:\n  - {id: base, path: base.json}\nconfig:\n  cost: 2.5\n"
+    )
+    with pytest.raises(ValueError, match="'cost' must be a mapping"):
+        cta.load_manifest(manifest_path)
+
+
+def test_incomplete_cost_options_are_an_error(
+    slower_runs: pathlib.Path,
+) -> None:
+    exit_code, stdout, stderr = _compare_slower(
+        slower_runs, "--gate=mean_step_ms:5%", "--cost-per-gpu-hour=2.5"
+    )
+    assert (exit_code, stdout) == (2, "")
+    assert "missing: gpus, hours_per_month" in stderr
+
+
+def test_cost_options_without_an_estimate_warn(
+    slower_runs: pathlib.Path,
+) -> None:
+    exit_code, stdout, stderr = _compare_slower(
+        slower_runs,
+        *_COST_ARGS,
+        "--gate=p99_step_ms:5%,mean_step_ms:5%",
+        "--format=json",
+    )
+    assert exit_code == 2
+    assert len(json.loads(stdout)["violations"]) == 2
+    assert "No cost estimate for 'p99_step_ms' (latency)" in stderr
+    assert "mean_step_ms" not in stderr
+
+    exit_code, _, stderr = _compare_slower(slower_runs, *_COST_ARGS)
+    assert exit_code == 0
+    assert "no effect without a gate" in stderr
+
+
+def test_no_cost_warnings_without_cost_options(
+    slower_runs: pathlib.Path,
+) -> None:
+    exit_code, _, stderr = _compare_slower(slower_runs, "--gate=p99_step_ms:5%")
+    assert (exit_code, stderr) == (2, "")
