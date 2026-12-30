@@ -130,6 +130,4 @@ def strings_from_ends(ends: np.ndarray, byte_buf: np.ndarray) -> pl.Series:
     """Decodes flat UTF-8 string bytes with end offsets into a Polars Series."""
     if len(ends) == 0:
         return pl.Series([], dtype=pl.String)
-    return pl.Series(
-        pl.from_arrow(_arrow.large_string_from_ends(ends, byte_buf))
-    )
+    return pl.Series(_arrow.large_string_from_ends(ends, byte_buf))

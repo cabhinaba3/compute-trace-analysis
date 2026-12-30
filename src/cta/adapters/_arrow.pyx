@@ -87,7 +87,7 @@ cdef void _array_capsule_destructor(object capsule) noexcept:
 cdef class LargeStringArray:
     """Zero-copy Arrow C Data Interface wrapper for a UTF-8 LargeString array.
 
-    Polars consumes this directly via ``pl.from_arrow(arr)`` using the standard
+    Polars consumes this directly via ``pl.Series(arr)`` using the standard
     Arrow PyCapsule protocol (``__arrow_c_array__``).
     """
 

@@ -54,11 +54,12 @@ Never commit raw captures (`.nsys-rep`, `.sqlite`, `.ncu-rep`, `.xplane.pb` and 
 ## Branches, commits and pull requests
 
 - `main` only changes through pull requests. Don't push to it, force-push it or delete it. Repository admins can bypass this; nobody else can.
+- A push to `release` uploads to PyPI, and an uploaded version can't be replaced. Merge into it only when the maintainer asks for a release. `CONTRIBUTING.md` has the steps.
 - Branch from the latest `main`. Use `fix/<slug>` for a bug fix and a short descriptive slug for anything else, such as `real-traces-from-hf`.
 - Commit subjects are imperative and in sentence case, with no prefix or trailing full stop: `Join GPU metrics on typeId as well as metricId`. Explain why in the body.
 - Commit with your GitHub noreply address if your email is private, or GitHub will refuse the push.
 - PRs are merged with a merge commit or a rebase, never squashed, so each commit should stand on its own. To catch up with `main` after a review has started, merge it into your branch. Don't rebase and force-push.
-- All five CI jobs must pass before a merge: `core-install` and `test` on Ubuntu and macOS with Python 3.12 and 3.13. `.github/rulesets/main.json` names these jobs, so if you rename a job or change the matrix in `ci.yml`, update the ruleset too. Otherwise PRs wait on a check that never runs.
+- All five CI jobs must pass before a merge: `core-install` and `test` on Ubuntu and macOS with Python 3.12 and 3.13. `main.json` and `release.json` in `.github/rulesets/` name these jobs, so if you rename a job or change the matrix in `ci.yml`, update both. Otherwise PRs wait on a check that never runs.
 - Agents merge a PR only when the maintainer asks them to.
 
 ## Pull request description

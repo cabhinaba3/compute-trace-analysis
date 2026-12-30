@@ -23,7 +23,7 @@ This runs the command under a profiler and saves the result in a folder that eve
 | GOAL | `.goal`, `.bin` |
 | Jetson `jtop` | `.json` |
 
-Install an extra with, for example, `pip install -e ".[ncu]"`. The others are `viz` for plots and `jax` for the upstream `xprof` tools.
+Install an extra with, for example, `pip install "compute-trace-analysis[ncu]"`. The others are `viz` for plots and `jax` for the upstream `xprof` tools.
 
 ## Look at one run
 
@@ -50,7 +50,7 @@ cta plot a b --kind breakdown --format svg
 cta plot --list-kinds
 ```
 
-Plots need the `viz` extra: `pip install -e ".[viz]"`.
+Plots need the `viz` extra: `pip install "compute-trace-analysis[viz]"`.
 
 ## Fail on a regression
 

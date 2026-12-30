@@ -1,9 +1,11 @@
 # Examples
 
-Each folder has a page with the commands, one plot and what it shows. They need the `viz` extra for the plots, but no GPU:
+Each folder has a page with the commands, one plot and what it shows. They need the repository and the `viz` extra for the plots, but no GPU:
 
 ```bash
-pip install -e ".[viz]"
+git clone https://github.com/cabhinaba3/compute-trace-analysis.git
+cd compute-trace-analysis
+pip install "compute-trace-analysis[viz]"
 ```
 
 | Example | Shows |

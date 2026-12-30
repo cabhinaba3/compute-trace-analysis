@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-30
+
+- A `.cta_cache` folder that came with someone else's files could make CTA read a Parquet file anywhere on the disk as a cached table. CTA now ignores a cache entry that points outside its own folder and reads the trace again.
+
+- Installing CTA needed a clone of the repository and a C compiler. It is now on PyPI: `pip install compute-trace-analysis`. There are wheels for Linux (x86_64 and aarch64) and for macOS on Apple silicon, for Python 3.12 and 3.13. Other systems compile it from the source package.
+
+- The package allowed dependency versions that CTA does not work with. With the oldest ones, `cta` stopped with an error before doing anything. It now needs Polars 1.22, Typer 0.16 and, for plots, Matplotlib 3.9 or newer.
+
+- With Polars 1.x, GOAL files could not be read, and neither could Nsight Systems exports whose MPI calls have no names. Both now work.
+
 - A CTA bundle could list a table outside its own folder, and CTA copied that file into its cache, whatever it was. Reading such a bundle is now an error. This includes tables behind a symbolic link that leads out of the folder, so copy those into the bundle. `cta cache clear` removes files that were copied before (#44).
 
 - Reading several CTA bundles as one run kept a row per bundle for each CUDA and OS runtime function. The rows are now summed by function name, as the nsys and kineto adapters do. The cta adapter's version is now 1.2, so bundles are ingested again once (#44).

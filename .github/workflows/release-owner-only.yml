@@ -1,0 +1,24 @@
+name: Release PRs from the owner only
+
+# GitHub cannot limit who opens a pull request to one branch, so this closes
+# those that others open to `release`. It never checks out their code.
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+    branches: [release]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close:
+    if: github.event.pull_request.user.login != github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr close "$PR" --repo "$GITHUB_REPOSITORY" --comment \
+            "Only the maintainer opens pull requests to \`release\`. Please open this one against \`main\`."

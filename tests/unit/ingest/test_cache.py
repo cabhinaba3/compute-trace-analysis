@@ -186,6 +186,47 @@ def test_ingest_replaces_an_entry_with_missing_tables(
     assert pl.read_parquet(paths["demo"])["x"].to_list() == [1, 2]
 
 
+@pytest.mark.parametrize("planted", ["absolute", "parent", "symlink"])
+def test_entry_pointing_outside_the_cache_is_ingested_again(
+    tmp_path: pathlib.Path, planted: str
+) -> None:
+    outside = tmp_path / "outside.parquet"
+    pl.DataFrame({"secret": [1]}).write_parquet(outside)
+    store = cache.CacheStore(tmp_path / "cache")
+    entry_dir = store.entry_dir(_DIGEST)
+    entry_dir.mkdir(parents=True)
+    (entry_dir / "link.parquet").symlink_to(outside)
+    file_name = {
+        "absolute": str(outside),
+        "parent": "../../../outside.parquet",
+        "symlink": "link.parquet",
+    }[planted]
+    assert (entry_dir / file_name).samefile(outside)
+    (entry_dir / "_meta.json").write_text(
+        json.dumps({"tables": {"demo": file_name}})
+    )
+
+    for adapter in (_WritingAdapter(), _FailingAdapter()):
+        paths = store.get_or_ingest(_artifact(), adapter)
+        assert pl.read_parquet(paths["demo"])["x"].to_list() == [1, 2]
+
+    assert pl.read_parquet(outside).columns == ["secret"]
+
+
+def test_cache_reached_through_a_linked_folder_is_used(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / "disk").mkdir()
+    link = tmp_path / "cache"
+    link.symlink_to(tmp_path / "disk", target_is_directory=True)
+    store = cache.CacheStore(link)
+    store.get_or_ingest(_artifact(), _WritingAdapter())
+
+    paths = store.get_or_ingest(_artifact(), _FailingAdapter())
+
+    assert pl.read_parquet(paths["demo"])["x"].to_list() == [1, 2]
+
+
 def test_cached_entry_repeats_only_the_warnings_of_its_adapter(
     tmp_path: pathlib.Path,
 ) -> None:

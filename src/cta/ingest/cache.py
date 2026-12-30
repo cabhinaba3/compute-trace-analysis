@@ -308,7 +308,11 @@ def _referenced_paths(
 def _read_entry(
     target_dir: pathlib.Path,
 ) -> tuple[dict[str, pathlib.Path], list[str]] | None:
-    """Returns the tables and warnings of an entry, or None if incomplete."""
+    """Returns the tables and warnings of an entry.
+
+    Returns None if the entry is incomplete or lists a file outside its own
+    folder, which CTA never writes but a cache from someone else can.
+    """
     meta_path = target_dir / "_meta.json"
     try:
         meta = orjson.loads(meta_path.read_bytes())
@@ -319,7 +323,11 @@ def _read_entry(
         messages = [str(message) for message in meta.get("warnings", [])]
     except (ValueError, KeyError, AttributeError, TypeError, OSError):
         return None
-    if cached_paths and all(path.exists() for path in cached_paths.values()):
+    entry_dir = target_dir.resolve()
+    if cached_paths and all(
+        path.is_file() and path.resolve().parent == entry_dir
+        for path in cached_paths.values()
+    ):
         return cached_paths, messages
     return None
 

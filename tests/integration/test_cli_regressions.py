@@ -110,7 +110,7 @@ def test_version_and_module_entry() -> None:
 
 
 def test_version_single_sourced() -> None:
-    repo_root = pathlib.Path(cta.__file__).resolve().parents[2]
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
     pyproject = (repo_root / "pyproject.toml").read_text()
     assert 'dynamic = ["version"]' in pyproject
     citation = (repo_root / "CITATION.cff").read_text()

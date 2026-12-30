@@ -131,7 +131,9 @@ def host_network_ops(
     frames = []
     mpi_query = _mpi_query(conn, tables, process)
     if mpi_query:
-        frames.append(_mpi_rows(pl.read_database(mpi_query, conn)))
+        mpi = pl.read_database(mpi_query, conn)
+        if mpi.height:
+            frames.append(_mpi_rows(mpi))
     if "UCP_SUBMIT_EVENTS" in tables:
         source = f"({_of_process(conn, 'UCP_SUBMIT_EVENTS', process)})"
         query = _UCX_QUERY.replace("UCP_SUBMIT_EVENTS", source)

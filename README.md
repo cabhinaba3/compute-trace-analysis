@@ -2,19 +2,19 @@
 
 CTA compares performance traces and shows what changed between two runs.
 
-![One GPT-2 training step at two batch sizes](examples/gpt2_batch_size/plot.png)
+![One GPT-2 training step at two batch sizes](https://raw.githubusercontent.com/cabhinaba3/compute-trace-analysis/main/examples/gpt2_batch_size/plot.png)
 
-*One step of GPT-2 training. After computing, the GPU waits for the last gradients, for about as long with the small batch as with the large one. The traces are generated from the times of real runs, see [the example](examples/gpt2_batch_size/README.md).*
+*One step of GPT-2 training. After computing, the GPU waits for the last gradients, for about as long with the small batch as with the large one. The traces are generated from the times of real runs, see [the example](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/examples/gpt2_batch_size/README.md).*
 
 ## Install
 
-You need Linux or macOS, Python 3.12 or newer, and a C compiler.
+You need Linux or macOS and Python 3.12 or newer.
 
 ```bash
-git clone https://github.com/cabhinaba3/compute-trace-analysis.git
-cd compute-trace-analysis
-pip install -e ".[viz]"
+pip install "compute-trace-analysis[viz]"
 ```
+
+`viz` is for the plots. If there is no wheel for your system, pip compiles CTA and needs a C compiler.
 
 ## Use
 
@@ -28,11 +28,11 @@ CTA reads traces from PyTorch (Kineto), Nsight Systems, Nsight Compute, JAX, Ten
 
 ## Read more
 
-- [Examples](examples/README.md)
-- [Using CTA](docs/usage.md): plots, gates for CI, several GPUs, Python
-- [Adding your own formats and plots](docs/extending.md)
-- [Contributing](CONTRIBUTING.md)
+- [Examples](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/examples/README.md)
+- [Using CTA](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/docs/usage.md): plots, gates for CI, several GPUs, Python
+- [Adding your own formats and plots](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/docs/extending.md)
+- [Contributing](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/CONTRIBUTING.md)
 
 ## License
 
-[GPL-2.0](LICENSE). To cite CTA, see [CITATION.cff](CITATION.cff).
+[GPL-2.0](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/LICENSE). To cite CTA, see [CITATION.cff](https://github.com/cabhinaba3/compute-trace-analysis/blob/main/CITATION.cff).

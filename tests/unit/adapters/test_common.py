@@ -62,7 +62,7 @@ def test_large_string_from_ends_accepts_read_only_buffers() -> None:
     array = _arrow.large_string_from_ends(
         ends, np.frombuffer(b"hello", dtype=np.uint8)
     )
-    assert pl.Series(pl.from_arrow(array)).to_list() == ["he", "llo"]
+    assert pl.Series(array).to_list() == ["he", "llo"]
 
 
 @pytest.mark.parametrize(
