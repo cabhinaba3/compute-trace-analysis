@@ -27,11 +27,11 @@ import csv
 import os
 import pathlib
 import shutil
-import subprocess
 from typing import Any
 
 import polars as pl
 
+from cta import _converter
 from cta import _optional
 from cta import models
 from cta import plugins
@@ -498,7 +498,7 @@ def _read_csv_text(path: pathlib.Path) -> str:
                 "install 'compute-trace-analysis[ncu]', put the 'ncu' CLI on "
                 f"PATH, or provide '{sibling_path.name}'."
             )
-        completed = subprocess.run(
+        completed = _converter.run(
             [
                 ncu_executable,
                 "--import",
@@ -509,9 +509,7 @@ def _read_csv_text(path: pathlib.Path) -> str:
                 "--print-units",
                 "base",
             ],
-            check=True,
-            capture_output=True,
-            text=True,
+            tool="ncu --import",
             timeout=_CONVERTER_TIMEOUT_S,
         )
         return completed.stdout

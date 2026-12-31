@@ -6,10 +6,10 @@ from collections.abc import Sequence
 import os
 import re
 import shutil
-import subprocess
 
 import polars as pl
 
+from cta import _converter
 from cta import plugins
 from cta import table_schemas
 from cta.profiling import base
@@ -225,11 +225,9 @@ class PerfProfiler:
             perf_exe = _find_perf(ctx)
             frames = []
             for rank, data_path in enumerate(data_files):
-                completed = subprocess.run(
+                completed = _converter.run(
                     [perf_exe, "script", "-i", str(data_path)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    tool="perf script",
                     timeout=_CONVERTER_TIMEOUT_S,
                 )
                 if ctx.keep_raw:

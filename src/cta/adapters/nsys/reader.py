@@ -14,12 +14,12 @@ import os
 import pathlib
 import shutil
 import sqlite3
-import subprocess
 from typing import Any, NamedTuple
 
 import numpy as np
 import polars as pl
 
+from cta import _converter
 from cta import models
 from cta import plugins
 from cta import table_schemas
@@ -96,7 +96,7 @@ def _resolve_sqlite(path: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
     )
     export_path = out_dir / f"{path.stem}.sqlite"
     if nsys_executable:
-        subprocess.run(
+        _converter.run(
             [
                 nsys_executable,
                 "export",
@@ -107,9 +107,7 @@ def _resolve_sqlite(path: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
                 str(export_path),
                 str(path),
             ],
-            check=True,
-            capture_output=True,
-            text=True,
+            tool="nsys export",
             timeout=_CONVERTER_TIMEOUT_S,
         )
         return export_path
