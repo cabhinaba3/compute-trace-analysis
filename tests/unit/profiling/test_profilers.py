@@ -36,6 +36,7 @@ from tests._fixtures import chakra as chakra_fixture
 from tests._fixtures import jax as jax_fixture
 from tests._fixtures import jtop as jtop_fixture
 from tests._fixtures import kineto as kineto_fixture
+from tests._fixtures import logs
 from tests._fixtures import ncu as ncu_fixture
 from tests._fixtures import nsys as nsys_fixture
 from tests._fixtures import trtexec as trtexec_fixture
@@ -366,9 +367,12 @@ def test_trtexec_ignores_exports_older_than_the_run(
     profiler.build_command(["trtexec", f"{flag}={user_path}"], ctx)
     if rewritten:
         os.utime(user_path)
-    tables = profiler.convert(ctx)
+    with logs.recorded() as records:
+        tables = profiler.convert(ctx)
     assert (table in tables) is rewritten
-    warned = [f"did not write {flag}=" in str(w.message) for w in recwarn]
+    assert len(records.of("trtexec.stale_export")) == (not rewritten)
+    assert str(user_path) not in str(records)
+    warned = [f"given with {flag} " in str(w.message) for w in recwarn]
     assert any(warned) is not rewritten
 
 

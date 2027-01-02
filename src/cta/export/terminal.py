@@ -107,7 +107,8 @@ def render_terminal_report(
                 text.Text(column),
                 justify="left" if column in ("metric", "unit") else "right",
             )
-        for row in summary.select(visible_columns).iter_rows(named=True):
+        # select() would read a group label such as "*" as a pattern.
+        for row in summary[visible_columns].iter_rows(named=True):
             cells = [
                 _format_cell(column, value, row)
                 for column, value in row.items()

@@ -142,7 +142,6 @@ class AnalysisConfig:
         collective_algorithm: Collective algorithm assumed when estimating the
             expected traffic of collectives (``"ring"`` by default).
         alpha: Significance level of the hypothesis tests.
-        plots: Declarative plot specs (the manifest's ``plots:`` list).
         ranks: Analyse only these ranks; None analyses all of them.
         devices: Analyse only kernels on these GPU devices; None analyses all.
         scope_depth: Scope level kernels are attributed to. None uses the

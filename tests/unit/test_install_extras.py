@@ -87,7 +87,7 @@ def test_errors_keep_the_brackets_of_install_hints(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     output.print_error("pip install 'compute-trace-analysis[viz]'")
-    output.print_warning("see [bold]this[/bold]")
+    output.print_warning("e", "see [bold]this[/bold]")
     err = capsys.readouterr().err
     assert "error: pip install 'compute-trace-analysis[viz]'" in err
     assert "warning: see [bold]this[/bold]" in err

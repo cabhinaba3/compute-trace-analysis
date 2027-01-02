@@ -6,11 +6,15 @@ import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import dag
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.aspects.distributed import graph_tables
+
+_log = log.get_logger(__name__)
 
 
 @plugins.register_aspect(
@@ -72,7 +76,9 @@ class CriticalPathAspect(plugins.Aspect):
                 "mean_slack_us": [],
                 "zero_slack_pct": [],
             }
-            for table_paths in tables[group.group_id]:
+            without_times: list[int] = []
+            n_nominal = 0
+            for index, table_paths in enumerate(tables[group.group_id]):
                 nodes, edges, _ = graph_tables.read_graph_tables(table_paths)
                 missing = nodes["duration_ns"].null_count()
                 timed = nodes.height == 0 or missing < nodes.height
@@ -80,12 +86,15 @@ class CriticalPathAspect(plugins.Aspect):
                     nodes = nodes.with_columns(
                         pl.col("duration_ns").fill_null(0)
                     )
-                dag_stats = dag.solve_distributed_dag(nodes, edges)
+                with log.fields(group=group.label, trial=index):
+                    dag_stats = dag.solve_distributed_dag(nodes, edges)
                 metric_values["dag_depth"].append(float(dag_stats.dag_depth))
                 metric_values["num_nodes"].append(float(dag_stats.num_nodes))
                 metric_values["num_edges"].append(float(dag_stats.num_edges))
                 if not timed:
+                    without_times.append(index)
                     continue
+                n_nominal += dag_stats.num_nominal_comm
                 metric_values["critical_path_us"].append(
                     dag_stats.critical_path_ns / 1e3
                 )
@@ -114,6 +123,17 @@ class CriticalPathAspect(plugins.Aspect):
                     dag_stats.zero_slack_ratio * 100.0
                 )
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_times, "no node has a duration"
+            )
+            if n_nominal:
+                _log.info(
+                    "critical_path.nominal_cost",
+                    "%d communication op(s) have no recorded duration and get "
+                    "the nominal cost of a 400GbE network",
+                    n_nominal,
+                    group=group.label,
+                )
             path_us = sum(metric_values["critical_path_us"])
             if path_us <= 0.0:
                 continue

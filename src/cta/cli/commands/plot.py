@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import pathlib
 from typing import Annotated
 
@@ -9,7 +10,11 @@ from rich import markup as rich_markup
 from rich import table
 import typer
 
+from cta import log
+from cta.cli import options
 from cta.cli import output
+
+_log = log.get_logger(__name__)
 
 
 def _parse_options(pairs: list[str] | None) -> dict[str, str]:
@@ -23,6 +28,22 @@ def _parse_options(pairs: list[str] | None) -> dict[str, str]:
             )
         options[key.strip()] = value
     return options
+
+
+def _log_unused(kinds: Iterable[str], given: Iterable[str]) -> None:
+    """Logs the options that none of the plot kinds has."""
+    from cta.viz import registry as viz_registry
+
+    known = {
+        option
+        for kind in kinds
+        for option in viz_registry.get_kind(kind).all_options()
+    }
+    unused = [option for option in given if option not in known]
+    if unused:
+        _log.warning(
+            "plot.options_unused", "no plot has these options", options=unused
+        )
 
 
 def _print_kinds() -> None:
@@ -160,8 +181,12 @@ def plot_command(
         ),
     ] = None,
     cache_dir: Annotated[
-        pathlib.Path, typer.Option("--cache-dir")
-    ] = pathlib.Path(".cta_cache"),
+        pathlib.Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="Cache directory (default .cta_cache; overrides manifest).",
+        ),
+    ] = None,
     list_kinds: Annotated[
         bool,
         typer.Option(
@@ -196,6 +221,8 @@ def plot_command(
             groups, config = ingest_manifest.load_manifest(
                 manifest, read_cost=False
             )
+            if cache_dir is not None:
+                config.cache_dir = cache_dir
             report = engine.run_comparison(groups, config)
         elif traces:
             if len(traces) == 1:
@@ -203,7 +230,7 @@ def plot_command(
                     traces[0],
                     warmup_steps=warmup_steps,
                     max_steps=max_steps,
-                    cache_dir=cache_dir,
+                    cache_dir=cache_dir or pathlib.Path(".cta_cache"),
                 )
             else:
                 report = api.compare(
@@ -212,7 +239,7 @@ def plot_command(
                     *traces[2:],
                     warmup_steps=warmup_steps,
                     max_steps=max_steps,
-                    cache_dir=cache_dir,
+                    cache_dir=cache_dir or pathlib.Path(".cta_cache"),
                 )
         else:
             raise typer.BadParameter(
@@ -240,6 +267,7 @@ def plot_command(
         if is_all_requested:
             target_kinds = [info.name for info in viz_registry.kind_catalog()]
             is_explicit = False
+            _log_unused(target_kinds, shared_options)
         else:
             target_kinds = kinds or ["breakdown"]
             is_explicit = True
@@ -258,6 +286,7 @@ def plot_command(
                 )
 
         drawn_count = 0
+        skipped: list[str] = []
         for kind_name in target_kinds:
             plot_kind = viz_registry.get_kind(kind_name)
             declared = plot_kind.all_options()
@@ -279,19 +308,34 @@ def plot_command(
                     f"[dim]  skipped {rich_markup.escape(plot_kind.name)}: "
                     f"{rich_markup.escape(str(exc))}[/dim]"
                 )
+                _log.debug(
+                    "plot.skipped",
+                    "the plot does not apply",
+                    kind=plot_kind.name,
+                    reason=str(exc),
+                )
+                skipped.append(plot_kind.name)
                 continue
             drawn_count += 1
             output.console.print(
                 f"[green]✓ Saved figure:[/green] "
                 f"{rich_markup.escape(str(figure_path))}"
             )
+        _log.info(
+            "plot.done",
+            "%d plot(s) drawn, %d skipped",
+            drawn_count,
+            len(skipped),
+            file_format=extension,
+            skipped=skipped,
+        )
         if not drawn_count:
             raise ValueError("no plot could be drawn for these traces")
-    except (ValueError, ImportError, FileNotFoundError) as exc:
+    except output.COMMAND_ERRORS as exc:
         output.print_error(exc)
         raise typer.Exit(code=2) from exc
 
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta plot`` to the application."""
-    app.command("plot")(plot_command)
+    app.command("plot")(options.logged(plot_command))

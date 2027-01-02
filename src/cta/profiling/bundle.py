@@ -16,9 +16,11 @@ import orjson
 import polars as pl
 import yaml
 
+from cta import log
 from cta.adapters.cta import reader as cta_reader
 from cta.profiling import base
 
+_log = log.get_logger(__name__)
 _DEFAULT_ROOT = pathlib.Path("cta_profiles")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HASH_CHUNK = 262144
@@ -159,8 +161,15 @@ def _previous_bundle_files(
         TypeError,
         AttributeError,
         yaml.YAMLError,
-    ):
-        pass  # no earlier bundle, or an unreadable one: delete nothing
+    ) as exc:
+        # No earlier bundle, or an unreadable one: delete nothing.
+        if not isinstance(exc, FileNotFoundError):
+            _log.info(
+                "bundle.old_unreadable",
+                "the earlier bundle in the folder can't be read, so its files "
+                "stay",
+                error=type(exc).__name__,
+            )
     found: dict[str, set[pathlib.Path]] = {"tables": set(), "raw": set()}
     for folder, names in recorded.items():
         for name in names:
@@ -268,7 +277,8 @@ def write_canonical_bundle(
             os.replace(staged, dst)
             written_paths[table_name] = dst
 
-    for stale in old_tables - set(written_paths.values()):
+    stale_tables = old_tables - set(written_paths.values())
+    for stale in stale_tables:
         stale.unlink(missing_ok=True)
     for stale in old_raw:
         stale.unlink(missing_ok=True)
@@ -319,6 +329,16 @@ def write_canonical_bundle(
         yaml.safe_dump(bundle_meta, sort_keys=False).encode("utf-8"),
     )
     _replace_text(manifest_path, manifest_data)
+    _log.info(
+        "bundle.done",
+        "wrote the bundle",
+        table_rows={
+            name: entry["rows"] for name, entry in manifest_tables.items()
+        },
+        raw_files=len(raw_paths),
+        old_files_removed=len(stale_tables) + len(old_raw),
+        world_size=world_size,
+    )
     return written_paths, raw_paths, bundle_meta
 
 
@@ -356,6 +376,12 @@ def cleanup_failed_run(
         preserved = _copy_raw_tree(raw_dir, dst) + _copy_raw_tree(
             sidecar_raw_dir, dst / "sidecar"
         )
+    _log.info(
+        "bundle.discarded",
+        "no bundle is written",
+        raw_files_kept=len(preserved),
+        folder_existed=existed_before,
+    )
 
     if existed_before or not out_dir.exists():
         return preserved

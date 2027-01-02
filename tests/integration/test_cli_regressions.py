@@ -55,6 +55,26 @@ def chakra_pair(tmp_path_factory: pytest.TempPathFactory) -> ChakraPair:
     return baseline_dir, candidate_dir, root / "cache"
 
 
+def test_manifest_rejects_duplicate_group_labels(
+    chakra_pair: ChakraPair, tmp_path: pathlib.Path
+) -> None:
+    baseline, candidate, cache_dir = chakra_pair
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text(
+        "groups:\n"
+        f"  - {{id: a, label: shared, path: {json.dumps(str(baseline))}}}\n"
+        f"  - {{id: b, label: shared, path: {json.dumps(str(candidate))}}}\n"
+    )
+
+    result = cli_runner.invoke(
+        cli_app.app,
+        ["compare", "--manifest", str(manifest), "--cache-dir", str(cache_dir)],
+    )
+
+    assert result.exit_code == 2
+    assert "labels must be unique: 'shared' is used by a, b" in result.output
+
+
 def test_parse_gate_spec_rejects_non_numeric() -> None:
     with pytest.raises(ValueError, match="not a number"):
         gating.parse_gate_spec("p99:abc%")
@@ -352,6 +372,133 @@ def test_dag_cycle_warns() -> None:
         dag.solve_distributed_dag(nodes, edges)
 
 
+@pytest.mark.parametrize("command", ["inspect", "verify-equivalence"])
+def test_missing_trace_has_clean_error(
+    tmp_path: pathlib.Path, command: str
+) -> None:
+    missing = str(tmp_path / "absent")
+    paths = [missing] if command == "inspect" else [missing, missing]
+    result = cli_runner.invoke(cli_app.app, [command, *paths])
+    assert result.exit_code == 2, result.exception
+    assert "absent" in result.stderr.replace("\n", "")
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["analyze", "compare"])
+def test_invalid_format_is_rejected_before_analysis(
+    chakra_pair: ChakraPair,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from cta import api
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Analysis ran despite an invalid format")
+
+    monkeypatch.setattr(api, command, unexpected)
+    baseline, candidate, cache = chakra_pair
+    paths = [str(baseline)]
+    if command == "compare":
+        paths.append(str(candidate))
+    result = cli_runner.invoke(
+        cli_app.app,
+        [command, *paths, "--format", "xml", "--cache-dir", str(cache)],
+    )
+    assert result.exit_code == 2
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "Unknown --format" in plain
+
+
+@pytest.mark.parametrize("command", ["analyze", "compare"])
+def test_export_import_failure_has_clean_error(
+    chakra_pair: ChakraPair,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from cta import models
+
+    def missing_viz(*args: Any, **kwargs: Any) -> None:
+        raise ImportError("Install matplotlib to export figures")
+
+    monkeypatch.setattr(models.Report, "export", missing_viz)
+    baseline, candidate, cache = chakra_pair
+    paths = [str(baseline)]
+    if command == "compare":
+        paths.append(str(candidate))
+    result = cli_runner.invoke(
+        cli_app.app,
+        [
+            command,
+            *paths,
+            "--format",
+            "json",
+            "--cache-dir",
+            str(cache),
+            "--out-dir",
+            str(tmp_path),
+            "--export",
+            "pdf",
+        ],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "Install matplotlib" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_plot_manifest_cache_selection(
+    tmp_path: pathlib.Path, override: bool
+) -> None:
+    chakra.write_run(tmp_path / "a", world_size=2, compute_us=500)
+    chakra.write_run(tmp_path / "b", world_size=2, compute_us=800)
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(
+        "groups:\n"
+        "  - {id: a, path: a}\n"
+        "  - {id: b, path: b}\n"
+        "config:\n"
+        "  cache_dir: manifest-cache\n"
+    )
+    args = [
+        "plot",
+        "--manifest",
+        str(manifest),
+        "--kind",
+        "skew",
+        "-o",
+        str(tmp_path / "figures"),
+    ]
+    if override:
+        args += ["--cache-dir", str(tmp_path / "cli-cache")]
+    result = cli_runner.invoke(cli_app.app, args)
+    assert result.exit_code == 0, result.output
+    expected = "cli-cache" if override else "manifest-cache"
+    unexpected = "manifest-cache" if override else "cli-cache"
+    assert list((tmp_path / expected).rglob("*.parquet"))
+    assert not (tmp_path / unexpected).exists()
+
+
+def test_plot_runtime_failure_has_clean_error(
+    chakra_pair: ChakraPair,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cta import api
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("Unable to read trace")
+
+    monkeypatch.setattr(api, "analyze", fail)
+    baseline, _, cache = chakra_pair
+    result = cli_runner.invoke(
+        cli_app.app,
+        ["plot", str(baseline), "--cache-dir", str(cache), "-o", str(tmp_path)],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "Unable to read trace" in result.stderr
+
+
 @pytest.fixture(scope="module")
 def slower_runs(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     """Writes runs with steps of 2.4 ms, 8% more and 25% more.
@@ -610,9 +757,10 @@ groups:
 config: {gates: {mean_step_ms: 5}, ranks: [1]}
 """
     )
-    result = cli_runner.invoke(
-        cli_app.app, ["compare", f"--manifest={manifest_path}", *_COST_ARGS]
-    )
+    with pytest.warns(RuntimeWarning, match="a #0: --ranks asks for 1"):
+        result = cli_runner.invoke(
+            cli_app.app, ["compare", f"--manifest={manifest_path}", *_COST_ARGS]
+        )
     assert result.exit_code == 2, result.output
     assert "skipped, 1 run each)" in " ".join(result.stdout.split())
 
@@ -631,3 +779,128 @@ def test_no_costs_are_shown_without_cost_options(
     )
     assert (exit_code, stderr) == (2, "")
     assert "cost" not in stdout
+
+
+@pytest.mark.parametrize("command", ["analyze", "compare"])
+def test_existing_file_is_not_an_output_directory(
+    chakra_pair: ChakraPair, tmp_path: pathlib.Path, command: str
+) -> None:
+    baseline, candidate, cache = chakra_pair
+    paths = (
+        [str(baseline)]
+        if command == "analyze"
+        else [str(baseline), str(candidate)]
+    )
+    target = tmp_path / "existing-file"
+    target.touch()
+    result = cli_runner.invoke(
+        cli_app.app,
+        [command, *paths, "--cache-dir", str(cache), "-o", str(target)],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "existing-file" in result.stderr.replace("\n", "")
+    assert "Traceback" not in result.stderr
+
+
+def test_analyze_takes_a_quoted_pattern_that_ends_in_a_wildcard_folder(
+    tmp_path: pathlib.Path,
+) -> None:
+    for rank in range(2):
+        folder = tmp_path / "run" / f"rank{rank}"
+        folder.mkdir(parents=True)
+        kineto.write_trace(folder / "trace.json")
+    result = cli_runner.invoke(
+        cli_app.app,
+        ["analyze", str(tmp_path / "run" / "*" / "trace.json")]
+        + ["--format", "json", "--cache-dir", str(tmp_path / "cache")],
+    )
+    assert result.exit_code == 0, result.exception
+    assert json.loads(result.stdout)["groups"] == ["run"]
+
+
+@pytest.mark.parametrize("labels", ["a,delta", "a,a_count"])
+def test_label_that_names_a_result_column_is_an_error(
+    tmp_path: pathlib.Path, labels: str
+) -> None:
+    paths = [tmp_path / "x.json", tmp_path / "y.json"]
+    for path in paths:
+        kineto.write_trace(path)
+    result = cli_runner.invoke(
+        cli_app.app,
+        ["compare", *map(str, paths), "--labels", labels]
+        + ["--cache-dir", str(tmp_path / "cache")],
+    )
+    assert result.exit_code == 2, result.exception
+    assert "give the groups other labels" in " ".join(result.stderr.split())
+
+
+@pytest.mark.parametrize("command", ["compare", "plot"])
+@pytest.mark.parametrize(
+    ("contents", "key"),
+    [
+        ("groups: [", "YAML"),
+        ("groups:", "groups"),
+        ("groups: [null]", "groups[0]"),
+        ("groups: []\nconfig: {gates: wrong}", "config.gates"),
+        ("groups: []\nconfig: {ranks: [null]}", "config.ranks"),
+    ],
+)
+def test_manifest_cli_reports_invalid_input(
+    tmp_path: pathlib.Path, command: str, contents: str, key: str
+) -> None:
+    path = tmp_path / "malformed.yaml"
+    path.write_text(contents)
+    result = cli_runner.invoke(cli_app.app, [command, "--manifest", str(path)])
+    assert result.exit_code == 2
+    assert "error:" in result.output.lower()
+    assert key in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize(
+    "gates",
+    [
+        ["--gate=mean_step_ms:5", "--gate=total_steps:5"],
+        ["--gate=total_steps:5", "-g", "mean_step_ms:5%"],
+        ["--gate=total_steps:5,mean_step_ms:5", "--gate=p99_step_ms:90"],
+    ],
+)
+def test_every_gate_option_counts(
+    slower_runs: pathlib.Path, gates: list[str]
+) -> None:
+    code, stdout, _ = _compare_slower(slower_runs, *gates)
+    assert code == 2
+    assert "Gate failed on 'mean_step_ms'" in stdout
+    others = [gate for gate in gates if "mean_step_ms" not in gate]
+    code, stdout, _ = _compare_slower(slower_runs, others[0])
+    assert (code, "Gate failed" in stdout) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("second", "message"),
+    [
+        ("--gate=mean_step_ms:50", "has two thresholds: 5% and 50%"),
+        ("--gate=total_steps", "Invalid gate 'total_steps'"),
+    ],
+)
+def test_second_gate_option_is_checked(
+    slower_runs: pathlib.Path, second: str, message: str
+) -> None:
+    code, _, stderr = _compare_slower(
+        slower_runs, "--gate=mean_step_ms:5", second
+    )
+    assert code == 2
+    assert message in " ".join(stderr.replace("│", " ").split())
+
+
+def test_every_gate_option_is_added_to_the_manifest_gates(
+    slower_runs: pathlib.Path,
+) -> None:
+    manifest_path = slower_runs / "gates.yaml"
+    manifest_path.write_text(_YAML_MANIFEST.format(cost="null"))
+    args = ["compare", f"--manifest={manifest_path}"]
+    args += ["--gate=mean_step_ms:90", "--gate=p99_step_ms:5"]
+    result = cli_runner.invoke(cli_app.app, args)
+    assert result.exit_code == 2
+    assert "Gate failed on 'p99_step_ms'" in result.stdout
+    assert "Gate failed on 'mean_step_ms'" not in result.stdout

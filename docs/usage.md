@@ -8,7 +8,7 @@
 cta profile cprofile -o runs/v1 -- python train.py
 ```
 
-This runs the command under a profiler and saves the result in a folder that every other command can read. `cta list` shows the other profilers, such as `nsys`, `kineto` and `tensorrt`. You can also skip this and give CTA traces you already have.
+This runs the command under a profiler and saves the result in a folder that every other command can read. `cta list` shows the other profilers, such as `nsys`, `kineto` and `tensorrt`. Options of a profiler go in `--opt`, for example `cta profile nsys --opt trace=cuda,nvtx -- python train.py`. If the profiler has no such option, CTA prints the ones it has before the run starts. You can also skip this and give CTA traces you already have.
 
 ## Trace formats
 
@@ -62,6 +62,7 @@ The command exits with code 2 if the candidate is more than 5% worse than the ba
 
 - "Worse" depends on the metric: longer for `mean_step_ms`, lower for `throughput_per_s`. The sign of the number is ignored.
 - With several candidates, each one is checked against the baseline.
+- For several gates, repeat the option or use commas: `--gate "mean_step_ms:5%,total_kernel_ms:10%"`. Two different limits for the same metric are an error.
 - A gate on a metric without a percent change is an error. That happens when a run doesn't have the metric, or when the baseline is 0 and the candidate isn't. `--allow-missing-gates` skips such gates.
 
 ## What a regression costs
@@ -106,6 +107,67 @@ cta verify-equivalence trace_a trace_b
 ```
 
 This checks a GOAL schedule against the Chakra trace it was made from: the number of ranks, the compute time and the bytes sent. These are totals, so also [plot who sends to whom](../examples/chakra_goal/README.md).
+
+## See what CTA does
+
+```bash
+cta compare a b -v                               # what CTA does, on stderr
+cta compare a b -vv                              # every detail
+cta compare a b --log-level info,ingest=debug    # every detail of one part
+cta compare a b --log-file run.jsonl             # every detail, in a file
+```
+
+These options work with every command, before or after its name. The output on stdout stays the same, so `--format json` can still be piped.
+
+With `-v`, a comparison of two traces takes 10 to 20 lines. These are some of the lines of `cta compare a b --max-steps 2 --gate mean_step_ms:5,p99_latency_ms:5 --allow-missing-gates -v`, without the time at the start:
+
+```
+INFO    ingest.discovery: found traces source=a label=a files_by_format={"nsys":1} world_size_by_format={"nsys":1}
+INFO    ingest.cache: not read from the cache group=a trial=0 format=nsys reason="the cache folder is new or empty" entry=c3cbe50d
+INFO    adapters.nsys.reader: 19 of 583 kernels and copies were launched outside every step group=a trial=0 format=nsys
+INFO    ingest.cache: ingest of 1 file(s) group=a trial=0 format=nsys entry=c3cbe50d table_rows={"kernels":583,"network_ops":1,"steps":40,"runtime":28,"osrt":0,"gpu_metrics":1501172,"runtime_calls":3225} dur_ms=1805.801
+INFO    engine: running 4 of 14 aspect(s) selected=["latency","kernels","overlap","network"]
+INFO    analysis.step_slicing: rows that the rank, device and step options leave group=a table_rows_before={"steps":40,"kernels":583,"network_ops":1} table_rows_after={"steps":2,"kernels":30,"network_ops":0}
+INFO    gating: gate passed metric=mean_step_ms aspect=latency candidate=b baseline_mean=260.0864805 candidate_mean=180.7159765 regression_pct=-30.516966451856764 allowed_pct=5.0 lower_is_better=true direction=declared failed=false
+WARNING engine: gates not checked, because no aspect reports them metrics=["p99_latency_ms"]
+```
+
+The `adapters` lines say what the reader of a format guessed or left out. With `-vv` they also say which rank each file got and why. These lines are saved with the cached tables, so you see them on every run. The ones that were repeated from the cache end in `from_cache=true`.
+
+A `WARNING` is something that probably makes the result differ from what you wanted, such as a gate that was not checked, or the same trace given twice.
+
+`--log-file` adds to the file if it is already a CTA log, and refuses any other file. Each line is a JSON object. In a script, use the `event` name and the fields in `data`, because the text in `msg` can change:
+
+```bash
+jq -r 'select(.event == "cache.miss") | [.data.group, .data.reason] | @tsv' run.jsonl  # why a trace was read again
+jq 'select(.event == "aspects.skipped") | .data.reasons' run.jsonl  # why an aspect did not run
+jq -c 'select(.event == "slice.done") | .data' run.jsonl  # rows before and after --ranks, --devices and the step options
+jq -r 'select(.event == "gate.checked") | .data | [.metric, .candidate, .regression_pct, .allowed_pct] | @tsv' run.jsonl  # what each gate compared
+jq -r 'select(.event == "aspect.run") | [.data.dur_ms, .data.aspect] | @tsv' run.jsonl | sort -n  # the time of each aspect
+```
+
+CTA prints a warning, for example about a trace without step markers or without a rank you asked for with `--ranks`, as one line on stderr, also without these options. The log file gets it too:
+
+```bash
+jq -c 'select(.level == "warning") | [.msg, .data]' run.jsonl
+```
+
+The file can contain paths, file names and kernel names from your traces, so read it before you attach it to an issue. JAX and the TensorBoard handler of PyTorch, for example, put the host name in the file name of a trace. The arguments of a program that `cta profile` runs are not logged, only its name and how many there are. An error or warning can contain them, so for that command the log only has the type of an error and the event name of a warning.
+
+To log every run, set `CTA_LOG` to a level such as `info` or `info,ingest=debug`. `-v` and `--log-level` replace it.
+
+`cta profile -v` shows the profiler, the rank and the launcher variable it comes from, how long your program ran and its exit code, how much the profiler wrote and the rows in each table. `kineto`, `jax` and `chakra` run inside the process of your program. That process writes to the same log, with the same `run` and its own `pid`. Under a launcher such as `torchrun`, all ranks can share one log file: what CTA logs about the profiling has the `rank`, and `run` tells which other records belong to it. CTA's logging is off while your program runs, and it doesn't change the program's own. To see why a capture failed or has no GPU work:
+
+```bash
+cta profile kineto --log-file run.jsonl -o runs/v1 -- python train.py
+jq -c 'select(.event == "kineto.activities" or .event == "inproc.end") | [.pid, .msg, .data]' run.jsonl
+```
+
+With `cta profile`, put `--` before your program. Without it, a `-v`, `--log-level` or `--log-file` after the program is an error, because CTA can't tell whom it is for:
+
+```bash
+cta profile cprofile -v -- python -m pytest -v    # the second -v is for pytest
+```
 
 ## Python
 

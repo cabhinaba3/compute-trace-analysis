@@ -18,6 +18,7 @@ import polars as pl
 from cta import models
 from cta import plugins
 from cta.adapters import common
+from cta.ingest import cache
 
 MANIFEST_NAME = "cta_profile.json"
 SCHEMA_VERSION = 1
@@ -92,7 +93,21 @@ def _resolve_table_path(
     return resolved
 
 
-@plugins.register_adapter("cta", version="1.2")
+def _note_origin(manifests: list[dict[str, Any]]) -> None:
+    """Notes what recorded the bundles."""
+    cache.debug_note(
+        "bundle.origin",
+        "%d bundle(s) of cta profile",
+        len(manifests),
+        profilers=sorted({str(m.get("profiler")) for m in manifests}),
+        sidecars=sorted(
+            {str(m["sidecar"]) for m in manifests if m.get("sidecar")}
+        ),
+        tables=sorted({str(name) for m in manifests for name in m["tables"]}),
+    )
+
+
+@plugins.register_adapter("cta", version="1.3")
 class CtaBundleAdapter:
     """Reads canonical CTA Parquet bundles (``cta_profile.json``).
 
@@ -102,7 +117,7 @@ class CtaBundleAdapter:
     """
 
     format_name = "cta"
-    version = "1.2"
+    version = "1.3"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether ``path`` is a canonical CTA profile manifest.
@@ -175,6 +190,7 @@ class CtaBundleAdapter:
         if len(paths) == 1:
             manifest_path = paths[0]
             manifest = _load_manifest(manifest_path)
+            _note_origin([manifest])
             result: dict[str, pathlib.Path] = {}
             for table_name, entry in manifest["tables"].items():
                 src = _resolve_table_path(manifest_path, table_name, entry)
@@ -184,13 +200,27 @@ class CtaBundleAdapter:
             return result
 
         frames_by_table: dict[str, list[pl.DataFrame]] = {}
-        for manifest_path in paths:
-            manifest = _load_manifest(manifest_path)
+        ranks_by_table: dict[str, list[tuple[str, set[int], set[int]]]] = {}
+        manifests = [_load_manifest(path) for path in paths]
+        _note_origin(manifests)
+        for manifest_path, manifest in zip(paths, manifests, strict=True):
             for table_name, entry in manifest["tables"].items():
                 src = _resolve_table_path(manifest_path, table_name, entry)
-                frames_by_table.setdefault(str(table_name), []).append(
-                    pl.read_parquet(src, glob=False)
-                )
+                frame = pl.read_parquet(src, glob=False)
+                frames_by_table.setdefault(str(table_name), []).append(frame)
+                if "rank" in frame.columns:
+                    ranks_by_table.setdefault(str(table_name), []).append(
+                        (
+                            f"{manifest_path.parent.name}/{manifest_path.name}",
+                            set(frame["rank"].drop_nulls().unique().to_list()),
+                            set(),
+                        )
+                    )
+        # Bundles of several profilers can have the same rank, but not the
+        # same table of it.
+        for bundles in ranks_by_table.values():
+            if common.warn_shared_ranks(bundles):
+                break
         merged = {
             table_name: (
                 frames[0]

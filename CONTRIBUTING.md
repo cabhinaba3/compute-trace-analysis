@@ -46,6 +46,7 @@ src/cta/
   table_schemas.py     tables shared by several formats
   gating.py, cost.py   regression gates and their cost
   diagnosis.py         what limits a run
+  log.py               event loggers and log sessions
   ingest/              finding traces, manifests and the Parquet cache
   profiling/           cta profile
   adapters/            one package per trace format
@@ -63,10 +64,10 @@ examples/              small comparisons to start from
 
 ## Release a version
 
-1. In a pull request to `main`, set the version in `src/cta/__init__.py`, `CITATION.cff` and `codemeta.json`, and put a heading with the version and date below "Unreleased" in `CHANGELOG.md`.
+1. In a pull request to `main`, set the version in `src/cta/__init__.py`, `CITATION.cff` and `codemeta.json`, and put a heading with the version and date below "Unreleased" in `CHANGELOG.md`. Under the heading, before the entries, sum the release up in one or two sentences.
 2. Open a pull request from `main` to `release` and merge it once the checks pass.
 
-`.github/workflows/release.yml` then builds and tests the packages, uploads them to PyPI, tags the commit and creates the GitHub release from the changelog. If a job fails, use "Re-run failed jobs". A version that already has a tag is not published again.
+`.github/workflows/release.yml` then builds and tests the packages, uploads them to PyPI, tags the commit and creates the GitHub release with that summary and a link to the changelog. If a job fails, use "Re-run failed jobs". A version that already has a tag is not published again.
 
 Only the maintainer can merge into `release`, through a pull request whose checks pass. Pull requests to it from anyone else are closed automatically, so open yours against `main`.
 

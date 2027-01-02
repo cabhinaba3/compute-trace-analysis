@@ -7,10 +7,14 @@ import pathlib
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 # Summary metric and the ``ncu_kernels`` column it duration-weights.
 _WEIGHTED_METRIC_COLUMNS = (
@@ -175,16 +179,19 @@ class RooflineAspect(plugins.Aspect):
             }
             group_kernels: list[pl.DataFrame] = []
             group_findings: list[pl.DataFrame] = []
-            for table_paths in tables[group.group_id]:
+            without_kernels: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 kernels_path = (
                     table_paths.get("ncu.ncu_kernels")
                     or table_paths.get("cta.ncu_kernels")
                     or table_paths.get("ncu_kernels")
                 )
                 if kernels_path is None:
+                    without_kernels.append(index)
                     continue
                 kernels = cache.read_table(kernels_path)
                 if kernels.is_empty():
+                    without_kernels.append(index)
                     continue
                 total_ns = float(kernels["duration_ns"].sum() or 0.0)
                 metric_values["total_kernel_us"].append(total_ns / 1e3)
@@ -233,6 +240,9 @@ class RooflineAspect(plugins.Aspect):
                     group_findings
                 )
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_kernels, "no profiled kernels"
+            )
             sm_pct = (
                 float(np.mean(metric_values["weighted_sm_pct"]))
                 if metric_values["weighted_sm_pct"]

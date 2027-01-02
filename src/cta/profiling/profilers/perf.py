@@ -5,15 +5,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 import os
 import re
-import shutil
 import subprocess
 
 import polars as pl
 
+from cta import log
 from cta import plugins
 from cta import table_schemas
 from cta.profiling import base
 
+_log = log.get_logger(__name__)
 _CONVERTER_TIMEOUT_S = float(os.environ.get("CTA_CONVERTER_TIMEOUT_S", "3600"))
 # Matches standard `perf script` header lines:
 #   python3 12345 [001] 1234.567890:   10101010 cycles:u: [optional flat frame]
@@ -29,21 +30,6 @@ _FRAME_RE = re.compile(
 )
 _OFFSET_RE = re.compile(r"\+0x[0-9a-fA-F]+$")
 _NS_EVENTS = ("task-clock", "cpu-clock", "duration_time")
-
-
-def _find_perf(ctx: base.ProfilerContext) -> str:
-    """Returns the ``perf`` executable path or raises ``RuntimeError``."""
-    exe = (
-        ctx.options.get("executable")
-        or shutil.which("perf")
-        or os.environ.get("PERF_PATH")
-    )
-    if not exe:
-        raise RuntimeError(
-            "Cannot run 'perf' profiler: 'perf' executable not found on PATH "
-            "(set PERF_PATH or pass --opt executable=/path/to/perf)."
-        )
-    return str(exe)
 
 
 def _parse_frame(text: str) -> tuple[str, str] | None:
@@ -91,6 +77,8 @@ def parse_perf_script(
 
     current_dur_ns = 0
     current_frames: list[tuple[str, str]] = []
+    events: set[str] = set()
+    lines_skipped = 0
 
     def _flush() -> None:
         if not current_frames:
@@ -119,24 +107,39 @@ def parse_perf_script(
         # Call-chain lines start with a tab; headers never do.
         header = None if raw_line[0] == "\t" else _HEADER_RE.match(raw_line)
         if header is None:
-            if raw_line[0].isspace():
-                parsed = _parse_frame(raw_line)
-                if parsed is not None:
-                    current_frames.append(parsed)
+            parsed = _parse_frame(raw_line) if raw_line[0].isspace() else None
+            if parsed is not None:
+                current_frames.append(parsed)
+            else:
+                lines_skipped += 1
             continue
         _flush()
         current_frames = []
         period_str = header.group("period")
         period = int(period_str) if period_str else None
-        current_dur_ns = _sample_duration_ns(
-            header.group("event"), period, freq_hz
-        )
+        event = header.group("event")
+        events.add(event)
+        current_dur_ns = _sample_duration_ns(event, period, freq_hz)
         rest = (header.group("rest") or "").strip()
         if rest:
             parsed = _parse_frame(rest)
             if parsed is not None:
                 current_frames.append(parsed)
     _flush()
+    _log.info(
+        "perf.parsed",
+        "what perf script printed",
+        samples=sum(samples for _, _, samples in totals.values()),
+        functions=len(totals),
+        samples_without_symbol=sum(
+            samples
+            for (name, _), (_, _, samples) in totals.items()
+            if name == "[unknown]"
+        ),
+        lines_skipped=lines_skipped,
+        events=sorted(events),
+        freq_hz=freq_hz,
+    )
 
     if not totals:
         return pl.DataFrame(schema=table_schemas.CPU_FUNCTIONS)
@@ -181,13 +184,14 @@ class PerfProfiler:
     name = "perf"
     version = "1.0"
     modes = ("subprocess",)
+    option_names = ("freq", "event", "call_graph", "executable")
     description = "Linux perf sampling CPU profiler (perf record + script)"
 
     def build_command(
         self, command: Sequence[str], ctx: base.ProfilerContext
     ) -> list[str]:
         """Builds the ``perf record`` command wrapping ``command``."""
-        perf_exe = _find_perf(ctx)
+        perf_exe = base.find_tool("perf", "perf", ctx.options, "PERF_PATH")
         freq = int(ctx.options.get("freq", 99))
         out_path = ctx.raw_dir / "perf.data"
         cmd = [perf_exe, "record", "-F", str(freq), "-g", "-o", str(out_path)]
@@ -222,16 +226,17 @@ class PerfProfiler:
                     f"perf produced no perf.data or .script files in "
                     f"{ctx.raw_dir}"
                 )
-            perf_exe = _find_perf(ctx)
+            perf_exe = base.find_tool("perf", "perf", ctx.options, "PERF_PATH")
             frames = []
             for rank, data_path in enumerate(data_files):
-                completed = subprocess.run(
-                    [perf_exe, "script", "-i", str(data_path)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=_CONVERTER_TIMEOUT_S,
-                )
+                with _log.span("perf.script", "running perf script"):
+                    completed = subprocess.run(
+                        [perf_exe, "script", "-i", str(data_path)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=_CONVERTER_TIMEOUT_S,
+                    )
                 if ctx.keep_raw:
                     (data_path.with_suffix(".script")).write_text(
                         completed.stdout, encoding="utf-8"

@@ -75,7 +75,8 @@ def export_markdown(
         headers = [_format_cell(column) for column in columns]
         lines.append("| " + " | ".join(headers) + " |")
         lines.append("| " + " | ".join(["---"] * len(columns)) + " |")
-        for row in summary.select(columns).iter_rows():
+        # select() would read a group label such as "*" as a pattern.
+        for row in summary[columns].iter_rows():
             cells = [_format_cell(value) for value in row]
             lines.append("| " + " | ".join(cells) + " |")
         lines.append("")

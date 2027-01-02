@@ -7,16 +7,25 @@ loaded first.
 from __future__ import annotations
 
 from collections.abc import Iterable
+import contextlib
+import dataclasses
 import glob
 import json
+import logging
 import pathlib
+import re
 from typing import Any
 
 import yaml
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.adapters import common
+
+_log = log.get_logger(__name__)
+# A line of the log names at most this many files.
+_MAX_NAMES = 10
 
 _BUNDLE_METADATA_NAMES = ("bundle.yaml", "bundle.yml", "bundle.json")
 
@@ -52,12 +61,37 @@ def detect_format(path: pathlib.Path) -> str | None:
     return None
 
 
-def _infer_world_size(paths: list[pathlib.Path]) -> int:
+def _infer_world_size(trace_format: str, paths: list[pathlib.Path]) -> int:
     """Returns the larger of the file count and the distinct encoded ranks."""
     if len(paths) <= 1:
         return 1
     ranks = {r for path in paths if (r := common.infer_rank(path, -1)) >= 0}
+    # Every cta_profile.json is the bundle of one rank.
+    if len(ranks) < len(paths) and trace_format != "cta":
+        _log.info(
+            "discover.world_size_guessed",
+            "counting each file as a rank, as not every name has its own",
+            format=trace_format,
+            files=len(paths),
+            ranks_in_names=len(ranks),
+        )
     return max(len(ranks), len(paths))
+
+
+def _log_skipped(
+    reason: str, files: list[pathlib.Path], kept: list[pathlib.Path]
+) -> None:
+    if len(files) == len(kept) or not _log.is_enabled(logging.INFO):
+        return
+    used = set(kept)
+    names = [path.name for path in files if path not in used]
+    _log.info(
+        "discover.skipped",
+        "skipped %d file(s)",
+        len(names),
+        reason=reason,
+        names=names[:_MAX_NAMES],
+    )
 
 
 def resolve_bundle(
@@ -86,8 +120,9 @@ def resolve_bundle(
     Args:
         source: A trace file, a directory, a glob pattern or trace files.
         label: Label of the bundle. Defaults to the file stem, the
-            directory's ``label`` metadata or its name, the glob's parent
-            directory name, or the stem of the first file in the list.
+            directory's ``label`` metadata or its name, the name of the
+            glob's closest parent directory that is more than a wildcard, or
+            the stem of the first file in the list.
         metadata: Metadata to attach to the bundle.
 
     Returns:
@@ -105,13 +140,21 @@ def resolve_bundle(
         source_text = str(source)
         source_path = pathlib.Path(source_text)
         is_pattern = any(char in source_text for char in "*?[]")
-        if is_pattern and not source_path.exists():
-            return _bundle_from_glob(source_text, label, bundle_metadata)
-        if not source_path.exists():
-            raise FileNotFoundError(f"Trace path does not exist: {source_path}")
-        if source_path.is_file():
-            return _bundle_from_single_file(source_path, label, bundle_metadata)
-        return _bundle_from_directory(source_path, label, bundle_metadata)
+        with log.fields(source=source_path.name or source_text):
+            _log.debug(
+                "discover.source", "looking for traces", path=source_text
+            )
+            if is_pattern and not source_path.exists():
+                return _bundle_from_glob(source_text, label, bundle_metadata)
+            if not source_path.exists():
+                raise FileNotFoundError(
+                    f"Trace path does not exist: {source_path}"
+                )
+            if source_path.is_file():
+                return _bundle_from_single_file(
+                    source_path, label, bundle_metadata
+                )
+            return _bundle_from_directory(source_path, label, bundle_metadata)
 
     files = sorted(pathlib.Path(item).resolve() for item in source)
     if not files:
@@ -120,6 +163,14 @@ def resolve_bundle(
     return _bundle_from_files(
         files, run_id=run_label, label=run_label, metadata=bundle_metadata
     )
+
+
+def _label_from_glob(pattern: str) -> str:
+    """Returns the closest folder that is more than a wildcard such as "*"."""
+    for folder in pathlib.Path(pattern).parents:
+        if re.sub(r"\[[^]]*\]|[*?]", "", folder.name):
+            return folder.name
+    return "glob"
 
 
 def _bundle_from_glob(
@@ -133,7 +184,7 @@ def _bundle_from_glob(
     )
     if not matched_paths:
         raise FileNotFoundError(f"No trace files matched pattern: {pattern}")
-    run_label = label or pathlib.Path(pattern).parent.name or "glob"
+    run_label = label or _label_from_glob(pattern)
     return _bundle_from_files(
         matched_paths, run_id=run_label, label=run_label, metadata=metadata
     )
@@ -152,11 +203,26 @@ def _bundle_from_single_file(
     artifact = models.TraceArtifact(
         format=trace_format, paths=(file_path.resolve(),), world_size=1
     )
+    _log_bundle(run_label, {trace_format: artifact})
     return models.RunBundle(
         run_id=run_label,
         label=run_label,
         artifacts={trace_format: artifact},
         metadata=metadata,
+    )
+
+
+def _log_bundle(label: str, artifacts: dict[str, models.TraceArtifact]) -> None:
+    _log.info(
+        "discover.bundle",
+        "found traces",
+        label=label,
+        files_by_format={
+            name: len(item.paths) for name, item in artifacts.items()
+        },
+        world_size_by_format={
+            name: item.world_size for name, item in artifacts.items()
+        },
     )
 
 
@@ -174,7 +240,19 @@ def _bundle_from_directory(
                 else json.loads(metadata_text)
             )
             if isinstance(loaded, dict):
+                _log.debug(
+                    "discover.metadata",
+                    "using the metadata of the folder",
+                    name=metadata_name,
+                    keys=list(loaded),
+                )
                 metadata = {**loaded, **metadata}
+            else:
+                _log.warning(
+                    "discover.metadata_ignored",
+                    "ignored, because it is not a mapping",
+                    name=metadata_name,
+                )
     files = sorted(
         file_path
         for file_path in bundle_dir.rglob("*")
@@ -188,7 +266,7 @@ def _bundle_from_directory(
         if file_path.name == "cta_profile.json"
     ]
     if cta_raw_dirs:
-        files = [
+        kept = [
             file_path
             for file_path in files
             if not any(
@@ -196,13 +274,19 @@ def _bundle_from_directory(
                 for raw_dir in cta_raw_dirs
             )
         ]
+        _log_skipped(
+            "raw/ is not read when there is a cta_profile.json",
+            files,
+            kept,
+        )
+        files = kept
     # Prefer .sqlite over .nsys-rep when both exist for the same stem.
     sqlite_stems = {
         file_path.with_suffix("")
         for file_path in files
         if file_path.suffix == ".sqlite"
     }
-    files = [
+    kept = [
         file_path
         for file_path in files
         if not (
@@ -210,6 +294,13 @@ def _bundle_from_directory(
             and file_path.with_suffix("") in sqlite_stems
         )
     ]
+    _log_skipped(
+        "the .sqlite export with the same name is read instead",
+        files,
+        kept,
+    )
+    _log_older_exports(set(files) - set(kept))
+    files = kept
     # Prefer an Nsight Compute report over CSV exports of it: reading both
     # counts every kernel once per file. Without ncu_report or the ncu CLI
     # the adapter still falls back to the report's <stem>.csv.
@@ -219,15 +310,41 @@ def _bundle_from_directory(
         if file_path.suffix.lower() in _NCU_REPORT_SUFFIXES
     }
     if ncu_report_stems:
-        files = [
+        kept = [
             file_path
             for file_path in files
             if not _is_ncu_csv_export(file_path, ncu_report_stems)
         ]
+        _log_skipped(
+            "the .ncu-rep with the same name stands for them",
+            files,
+            kept,
+        )
+        files = kept
     run_label = label or str(metadata.get("label", bundle_dir.name))
     return _bundle_from_files(
         files, run_id=bundle_dir.name, label=run_label, metadata=metadata
     )
+
+
+def _log_older_exports(reports: set[pathlib.Path]) -> None:
+    """Logs the .sqlite files that can come from an earlier capture."""
+    if not _log.is_enabled(logging.INFO):
+        return
+    older = []
+    for report in sorted(reports):
+        export = report.with_suffix(".sqlite")
+        with contextlib.suppress(OSError):
+            if export.stat().st_mtime < report.stat().st_mtime:
+                older.append(export.name)
+    if older:
+        _log.info(
+            "discover.older_export",
+            "%d .sqlite file(s) are older than the .nsys-rep and may be from "
+            "an earlier capture",
+            len(older),
+            names=older[:_MAX_NAMES],
+        )
 
 
 def _is_ncu_csv_export(
@@ -276,6 +393,10 @@ def _bundle_from_files(
         ValueError: None of the files is a recognised trace file.
     """
     paths_by_format: dict[str, list[pathlib.Path]] = {}
+    unknown: list[pathlib.Path] = []
+    cta_dirs = {
+        path.parent for path in files if path.name == "cta_profile.json"
+    }
     for file_path in files:
         if file_path.name in _BUNDLE_METADATA_NAMES:
             continue
@@ -284,6 +405,11 @@ def _bundle_from_files(
             paths_by_format.setdefault(trace_format, []).append(
                 file_path.resolve()
             )
+        elif file_path.suffix != ".parquet" or cta_dirs.isdisjoint(
+            file_path.parents
+        ):
+            unknown.append(file_path)
+    _log_skipped("no adapter reads them", unknown, [])
     if not paths_by_format:
         raise ValueError(
             f"No recognized trace files found for bundle '{label}'"
@@ -292,10 +418,11 @@ def _bundle_from_files(
         trace_format: models.TraceArtifact(
             format=trace_format,
             paths=tuple(paths),
-            world_size=_infer_world_size(paths),
+            world_size=_infer_world_size(trace_format, paths),
         )
         for trace_format, paths in paths_by_format.items()
     }
+    _log_bundle(label, artifacts)
     return models.RunBundle(
         run_id=run_id, label=label, artifacts=artifacts, metadata=metadata
     )
@@ -310,17 +437,19 @@ def resolve_trial_group(
     """Builds a trial group from a group, a bundle, a path or several trials.
 
     Args:
-        source: A trial group (returned unchanged), a run bundle (one
-            trial), a path or glob for ``resolve_bundle`` (one trial), or an
-            iterable of paths and bundles (one trial each; paths are
-            resolved with ``resolve_bundle``).
-        label: Group label. Defaults to the label of the (first) bundle.
-        tags: Group tags. Defaults to the metadata of the (first) bundle. A
-            path ``source`` also receives them as bundle metadata.
+        source: A trial group, a run bundle (one trial), a path or glob
+            for ``resolve_bundle`` (one trial), or an iterable of paths and
+            bundles (one trial each).
+        label: Defaults to the existing group's label or the first bundle's
+            label. An empty string clears the label.
+        tags: Defaults to the existing group's tags or the first bundle's
+            metadata. An empty mapping clears the group tags. A path
+            ``source`` also receives the supplied tags as bundle metadata.
 
     Returns:
         The trial group. Its id is the bundle's run id for a single bundle
-        or path, and the group label for an iterable.
+        or path, and the group label for an iterable. An existing group
+        keeps its id and trials and is copied only for explicit overrides.
 
     Raises:
         FileNotFoundError: A path does not exist or a glob matches nothing.
@@ -328,16 +457,21 @@ def resolve_trial_group(
             trace file.
     """
     if isinstance(source, models.TrialGroup):
-        return source
+        if label is None and tags is None:
+            return source
+        return dataclasses.replace(
+            source,
+            label=source.label if label is None else label,
+            tags=dict(source.tags if tags is None else tags),
+        )
     if isinstance(source, (str, pathlib.Path)):
         source = resolve_bundle(source, label=label, metadata=tags)
     if isinstance(source, models.RunBundle):
-        group_label = label or source.label
         return models.TrialGroup(
             group_id=source.run_id,
-            label=group_label,
+            label=source.label if label is None else label,
             trials=(source,),
-            tags=dict(tags or source.metadata),
+            tags=dict(source.metadata if tags is None else tags),
         )
     bundles = tuple(
         item if isinstance(item, models.RunBundle) else resolve_bundle(item)
@@ -345,10 +479,10 @@ def resolve_trial_group(
     )
     if not bundles:
         raise ValueError("TrialGroup requires at least one RunBundle")
-    group_label = label or bundles[0].label
+    group_label = bundles[0].label if label is None else label
     return models.TrialGroup(
         group_id=group_label,
         label=group_label,
         trials=bundles,
-        tags=dict(tags or bundles[0].metadata),
+        tags=dict(bundles[0].metadata if tags is None else tags),
     )

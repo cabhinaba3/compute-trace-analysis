@@ -10,9 +10,12 @@ import functools
 import pathlib
 
 from cta import _optional
+from cta import log
 from cta import models
 from cta.export import writers
 from cta.viz import registry
+
+_log = log.get_logger(__name__)
 
 
 def _write_figures(
@@ -21,13 +24,39 @@ def _write_figures(
     """Writes one ``<kind>.<extension>`` per exported kind that applies."""
     _optional.require("matplotlib", extra="viz", purpose="exporting figures")
     written: dict[str, pathlib.Path] = {}
+    skipped: list[str] = []
     for kind in registry.exported_kinds():
         figure_path = out_dir / f"{kind}.{extension}"
         try:
             report.plot(kind, path=figure_path)
-        except ValueError:
-            continue  # the kind does not apply to this report
+        except registry.NotApplicableError as exc:
+            _log.debug(
+                "plot.skipped",
+                "the plot does not apply",
+                kind=kind,
+                reason=str(exc),
+            )
+            skipped.append(kind)
+            continue
+        except ValueError as exc:
+            _log.warning(
+                "plot.failed",
+                "a plot could not be drawn and is left out",
+                kind=kind,
+                reason=str(exc),
+            )
+            _log.debug("plot.error", "the plot failed", exc_info=exc, kind=kind)
+            skipped.append(kind)
+            continue
         written[f"{extension}:{kind}"] = figure_path
+    _log.info(
+        "plot.done",
+        "%d plot(s) drawn, %d skipped",
+        len(written),
+        len(skipped),
+        file_format=extension,
+        skipped=skipped,
+    )
     return written
 
 

@@ -9,23 +9,29 @@ Parquet files from disk.
 
 from __future__ import annotations
 
+import collections
 from collections.abc import Callable, Iterable, Iterator
 import contextlib
 import contextvars
 import hashlib
+import logging
 import os
 import pathlib
 import shutil
 import tempfile
 import threading
-from typing import Any
-import warnings
+from typing import Any, NamedTuple
 
 import orjson
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
+
+_log = log.get_logger(__name__)
+# For notes of an adapter that is called directly, without the cache.
+_adapters_log = log.get_logger("cta.adapters")
 
 _FULL_HASH_LIMIT = 4 * 1024 * 1024  # 4 MiB
 _INTERIOR_SAMPLES = 14
@@ -60,7 +66,11 @@ class TableSession:
             hit = self._tables.get(key)
         if hit is not None:
             return hit
-        df = pl.read_parquet(key, glob=False)
+        with _log.debug_span(
+            "table.read", "table %s", key.stem, entry=key.parent.name[:8]
+        ) as span:
+            df = pl.read_parquet(key, glob=False)
+            span.set(rows=df.height)
         with self._lock:
             return self._tables.setdefault(key, df)
 
@@ -140,13 +150,33 @@ def active_session() -> TableSession | None:
     return _ACTIVE_SESSION.get()
 
 
+# The notes of one trace, and those with the same event, by level.
+_MAX_NOTES = 200
+_MAX_REPEATS = {logging.INFO: 3, logging.DEBUG: 20}
+
+
+class _Notes(NamedTuple):
+    """What an adapter noted about the trace it is reading."""
+
+    logger: log.EventLogger
+    saved: list[dict[str, Any]]
+    counts: collections.Counter[tuple[int, str]]
+    left_out: collections.Counter[tuple[int, str]]
+
+
+_NOTES: contextvars.ContextVar[_Notes | None] = contextvars.ContextVar(
+    "cta_ingest_notes", default=None
+)
 _INGEST_WARNINGS: contextvars.ContextVar[list[str] | None] = (
     contextvars.ContextVar("cta_ingest_warnings", default=None)
+)
+_WARNING_LABEL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "cta_warning_label", default=""
 )
 
 
 def warn(message: str) -> None:
-    """Issues a RuntimeWarning about a trace.
+    """Issues a ``cta.log.CtaWarning`` about a trace.
 
     Adapters use this instead of ``warnings.warn``. The warning is saved with
     the tables and repeated whenever they are read from the cache.
@@ -157,7 +187,127 @@ def warn(message: str) -> None:
     recorded = _INGEST_WARNINGS.get()
     if recorded is not None:
         recorded.append(message)
-    warnings.warn(message, RuntimeWarning, stacklevel=1)
+    label = _WARNING_LABEL.get()
+    text = f"{label}: {message}" if label else message
+    log.warn("ingest.warning", "%s", text)
+
+
+def note(event: str, msg: str, /, *args: object, **fields: object) -> None:
+    """Logs a decision of an adapter that explains a result, at INFO.
+
+    The note is saved with the tables, also when nothing is logged, and logged
+    again whenever they are read from the cache, with ``from_cache=true``. Call
+    it from the thread that runs ``ingest``. Of an event that comes back for
+    many files, only the first few are logged, and the rest are counted.
+
+    Args:
+        event: Name of the event, such as ``my_format.steps_guessed``.
+        msg: The message, with ``%`` placeholders for ``args``.
+        *args: Arguments of the message.
+        **fields: Fields of the record.
+    """
+    _note(logging.INFO, event, msg, args, fields)
+
+
+def debug_note(
+    event: str, msg: str, /, *args: object, **fields: object
+) -> None:
+    """Logs a detail like :func:`note`, at DEBUG."""
+    _note(logging.DEBUG, event, msg, args, fields)
+
+
+def _note(
+    level: int,
+    event: str,
+    msg: str,
+    args: tuple[object, ...],
+    fields: dict[str, Any],
+) -> None:
+    notes = _NOTES.get()
+    if notes is None:
+        emit = (
+            _adapters_log.info if level == logging.INFO else _adapters_log.debug
+        )
+        emit(event, msg, *args, **fields)
+        return
+    notes.counts[level, event] += 1
+    if (
+        notes.counts[level, event] <= _MAX_REPEATS[level]
+        and len(notes.saved) < _MAX_NOTES - 1
+    ):
+        _save_note(notes, level, event, msg, args, fields)
+    else:
+        notes.left_out[level, event] += 1
+
+
+def _save_note(
+    notes: _Notes,
+    level: int,
+    event: str,
+    msg: str,
+    args: tuple[object, ...],
+    fields: dict[str, Any],
+) -> None:
+    emit = notes.logger.info if level == logging.INFO else notes.logger.debug
+    emit(event, msg, *args, **fields)
+    saved = log.storable(event, msg, args, fields)
+    notes.saved.append({**saved, "detail": level == logging.DEBUG})
+
+
+@contextlib.contextmanager
+def notes_of(adapter: plugins.TraceAdapter) -> Iterator[list[dict[str, Any]]]:
+    """Collects the notes of an adapter, which log under its module's name.
+
+    Args:
+        adapter: The adapter that runs inside the block.
+
+    Yields:
+        The notes, as they are saved in the cache.
+    """
+    notes = _Notes(
+        log.get_logger(str(type(adapter).__module__)),
+        [],
+        collections.Counter(),
+        collections.Counter(),
+    )
+    token = _NOTES.set(notes)
+    try:
+        yield notes.saved
+        if notes.left_out:
+            _save_note(
+                notes,
+                max(level for level, _ in notes.left_out),
+                "notes.left_out",
+                "%d more notes of these kinds",
+                (notes.left_out.total(),),
+                {
+                    "count_by_event": {
+                        e: n for (_, e), n in notes.left_out.items()
+                    }
+                },
+            )
+    finally:
+        _NOTES.reset(token)
+
+
+def _repeat_notes(
+    adapter: plugins.TraceAdapter, notes: list[dict[str, Any]]
+) -> None:
+    """Logs saved notes again.
+
+    Anyone can write a cache, so a note is never logged above INFO and can't
+    replace the fields that say which trace it is about.
+    """
+    logger = log.get_logger(str(type(adapter).__module__))
+    reserved = {*log.current_fields(), "exc_info"}
+    for saved in notes:
+        emit = logger.debug if saved["detail"] else logger.info
+        fields = {
+            name: value
+            for name, value in saved["data"].items()
+            if name not in reserved
+        } | {"from_cache": True}
+        emit(saved["event"], "%s", saved["msg"], **fields)
 
 
 def compute_artifact_digest(
@@ -206,6 +356,10 @@ def _hash_file(hasher: hashlib.blake2b, path: pathlib.Path) -> None:
         hasher.update(fh.read(_SAMPLE_CHUNK))
 
 
+# When an entry was written, and its metadata.
+_Written = tuple[int, dict[str, Any]]
+
+
 class CacheStore:
     """A directory of ingested trace tables, keyed by artifact digest."""
 
@@ -214,6 +368,8 @@ class CacheStore:
         self.root = root
         self._locks_guard = threading.Lock()
         self._digest_locks: dict[str, threading.Lock] = {}
+        self._entries_lock = threading.Lock()
+        self._entries: dict[tuple[str, ...], list[_Written]] | None = None
 
     def _lock_for(self, digest: str) -> threading.Lock:
         with self._locks_guard:
@@ -228,7 +384,11 @@ class CacheStore:
         return self.root / digest[:2] / digest
 
     def get_or_ingest(
-        self, artifact: models.TraceArtifact, adapter: plugins.TraceAdapter
+        self,
+        artifact: models.TraceArtifact,
+        adapter: plugins.TraceAdapter,
+        *,
+        warning_label: str = "",
     ) -> dict[str, pathlib.Path]:
         """Returns the artifact's cached tables, ingesting them on a miss.
 
@@ -236,19 +396,69 @@ class CacheStore:
         entry. Its tables are then moved into the entry one by one and
         ``_meta.json`` is written last, so another process sharing the cache
         never sees an entry whose tables are incomplete.
+
+        Args:
+            artifact: The trace files.
+            adapter: The adapter that reads them.
+            warning_label: Text to put in front of the warnings about this
+                trace. Python shows a text only once, so without it two
+                traces with the same file name share one warning.
+
+        Returns:
+            The path of each table's Parquet file.
         """
-        digest = artifact.digest or compute_artifact_digest(
-            artifact, adapter.version, _referenced_paths(adapter, artifact)
-        )
+        token = _WARNING_LABEL.set(warning_label)
+        try:
+            with log.fields(format=artifact.format):
+                return self._get_or_ingest(artifact, adapter)
+        finally:
+            _WARNING_LABEL.reset(token)
+
+    def _get_or_ingest(
+        self, artifact: models.TraceArtifact, adapter: plugins.TraceAdapter
+    ) -> dict[str, pathlib.Path]:
+        with _log.debug_span("cache.key", "cache key") as span:
+            referenced: list[pathlib.Path] = []
+            digest = artifact.digest
+            if not digest:
+                referenced = _referenced_paths(adapter, artifact)
+                digest = compute_artifact_digest(
+                    artifact, adapter.version, referenced
+                )
+            if _log.is_enabled(logging.DEBUG):
+                span.set(
+                    entry=digest[:8],
+                    digest=digest,
+                    adapter_version=adapter.version,
+                    world_size=artifact.world_size,
+                    file_details=_describe_files(
+                        [*artifact.paths, *referenced]
+                    ),
+                )
         with self._lock_for(digest):
             target_dir = self.entry_dir(digest)
-            entry = _read_entry(target_dir)
+            entry, problem = _read_entry(target_dir)
             if entry is not None:
-                cached_paths, messages = entry
+                cached_paths, messages, notes = entry
+                if _log.is_enabled(logging.INFO):
+                    _log.info(
+                        "cache.hit",
+                        "read from the cache",
+                        entry=digest[:8],
+                        table_rows=_row_counts(cached_paths),
+                    )
+                _repeat_notes(adapter, notes)
                 for message in messages:
                     warn(message)
                 return cached_paths
 
+            if _log.is_enabled(logging.INFO):
+                _log.info(
+                    "cache.miss",
+                    "not read from the cache",
+                    reason=problem or self._why_new(artifact, adapter.version),
+                    entry=digest[:8],
+                )
             target_dir.parent.mkdir(parents=True, exist_ok=True)
             stage_dir = pathlib.Path(
                 tempfile.mkdtemp(
@@ -258,10 +468,26 @@ class CacheStore:
             recorded: list[str] = []
             token = _INGEST_WARNINGS.set(recorded)
             try:
-                ingested_paths = adapter.ingest(artifact, stage_dir)
-                entry = _read_entry(target_dir)
+                with (
+                    notes_of(adapter) as notes,
+                    _log.span(
+                        "ingest.read",
+                        "ingest of %d file(s)",
+                        len(artifact.paths),
+                        entry=digest[:8],
+                    ) as span,
+                ):
+                    ingested_paths = adapter.ingest(artifact, stage_dir)
+                    if _log.is_enabled(logging.INFO):
+                        span.set(table_rows=_row_counts(ingested_paths))
+                entry, _ = _read_entry(target_dir)
                 if entry is not None:
-                    cached_paths, _ = entry
+                    _log.debug(
+                        "cache.race",
+                        "another process wrote the entry first; using that",
+                        entry=digest[:8],
+                    )
+                    cached_paths = entry.tables
                     _rekey_session(ingested_paths, cached_paths)
                     return cached_paths
                 return _publish(
@@ -269,12 +495,44 @@ class CacheStore:
                     adapter,
                     ingested_paths,
                     recorded,
+                    notes,
                     stage_dir,
                     target_dir,
                 )
             finally:
                 _INGEST_WARNINGS.reset(token)
                 shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _why_new(self, artifact: models.TraceArtifact, version: str) -> str:
+        """Compares a trace that has no entry with the last one it had."""
+        if artifact.digest:
+            return "no entry for this digest"
+        with self._entries_lock:
+            if self._entries is None:
+                self._entries = _entries_by_files(self.root)
+        if not self._entries:
+            return "the cache folder is new or empty"
+        entries = self._entries.get(
+            (artifact.format, *sorted(map(str, artifact.paths)))
+        )
+        if not entries:
+            return "no entry for these files"
+        # Other versions of CTA can use the same cache.
+        _, meta = max(
+            entries,
+            key=lambda entry: (entry[1].get("version") == version, entry[0]),
+        )
+        if meta.get("version") != version:
+            return (
+                f"the adapter's version was {meta.get('version')} and is now "
+                f"{version}"
+            )
+        if meta.get("world_size") != artifact.world_size:
+            return (
+                f"the world size was {meta.get('world_size')} and is now "
+                f"{artifact.world_size}"
+            )
+        return "the files or their modification times have changed"
 
     def status(self) -> dict[str, int]:
         """Returns entry count and total byte size of the cache."""
@@ -293,6 +551,12 @@ class CacheStore:
         entry_count = self.status()["entries"]
         if self.root.exists():
             shutil.rmtree(self.root)
+        _log.debug(
+            "cache.clear",
+            "cleared the cache",
+            entries=entry_count,
+            folder=str(self.root.absolute()),
+        )
         return entry_count
 
 
@@ -305,13 +569,80 @@ def _referenced_paths(
     return list(referenced(artifact))
 
 
-def _read_entry(
-    target_dir: pathlib.Path,
-) -> tuple[dict[str, pathlib.Path], list[str]] | None:
-    """Returns the tables and warnings of an entry.
+def _describe_files(paths: Iterable[pathlib.Path]) -> list[dict[str, Any]]:
+    """Returns what the cache key depends on, apart from the content."""
+    files = []
+    for path in paths:
+        with contextlib.suppress(OSError):
+            stat = path.stat()
+            files.append(
+                {
+                    "name": path.name,
+                    "bytes": stat.st_size,
+                    "modified_ns": stat.st_mtime_ns,
+                }
+            )
+    return files
 
-    Returns None if the entry is incomplete or lists a file outside its own
-    folder, which CTA never writes but a cache from someone else can.
+
+def _row_counts(
+    table_paths: dict[str, pathlib.Path],
+) -> dict[str, int | None]:
+    """Returns the rows of each table, read from the Parquet footers."""
+    counts: dict[str, int | None] = {}
+    for name, path in table_paths.items():
+        try:
+            table = pl.scan_parquet(path, glob=False)
+            counts[name] = table.select(pl.len()).collect().item()
+        except (OSError, pl.exceptions.PolarsError):
+            counts[name] = None
+    return counts
+
+
+def _entries_by_files(
+    root: pathlib.Path,
+) -> dict[tuple[str, ...], list[_Written]]:
+    """Returns the metadata of all entries, by format and trace files."""
+    entries: dict[tuple[str, ...], list[_Written]] = {}
+    with contextlib.suppress(OSError):
+        for meta_path in root.glob("*/*/_meta.json"):
+            # A cache from someone else can hold anything.
+            with contextlib.suppress(ValueError, KeyError, TypeError, OSError):
+                meta = orjson.loads(meta_path.read_bytes())
+                key = (meta["format"], *sorted(meta["sources"]))
+                written = meta_path.stat().st_mtime_ns
+                entries.setdefault(key, []).append((written, meta))
+    return entries
+
+
+class _Entry(NamedTuple):
+    """What the cache holds of one trace."""
+
+    tables: dict[str, pathlib.Path]
+    warnings: list[str]
+    notes: list[dict[str, Any]]
+
+
+def _usable_notes(notes: object) -> list[dict[str, Any]]:
+    """Returns the notes of an entry that have the form CTA writes."""
+    if not isinstance(notes, list):
+        return []
+    return [
+        {**item, "detail": item.get("detail") is not False}
+        for item in notes[:_MAX_NOTES]
+        if isinstance(item, dict)
+        and isinstance(item.get("event"), str)
+        and isinstance(item.get("msg"), str)
+        and isinstance(item.get("data"), dict)
+    ]
+
+
+def _read_entry(target_dir: pathlib.Path) -> tuple[_Entry | None, str]:
+    """Returns an entry, or None and why it is unusable.
+
+    The entry is None if it is incomplete or lists a file outside its own
+    folder, which CTA never writes but a cache from someone else can. The
+    reason is empty if there is no entry at all.
     """
     meta_path = target_dir / "_meta.json"
     try:
@@ -321,15 +652,22 @@ def _read_entry(
             for name, file_name in meta["tables"].items()
         }
         messages = [str(message) for message in meta.get("warnings", [])]
-    except (ValueError, KeyError, AttributeError, TypeError, OSError):
-        return None
+        notes = _usable_notes(meta.get("notes"))
+    except FileNotFoundError:
+        return None, ""
+    except (ValueError, KeyError, AttributeError, TypeError, OSError) as exc:
+        return None, f"its entry can't be read ({type(exc).__name__})"
     entry_dir = target_dir.resolve()
-    if cached_paths and all(
-        path.is_file() and path.resolve().parent == entry_dir
-        for path in cached_paths.values()
-    ):
-        return cached_paths, messages
-    return None
+    unusable = [
+        name
+        for name, path in cached_paths.items()
+        if not path.is_file() or path.resolve().parent != entry_dir
+    ]
+    if unusable:
+        return None, f"its entry lacks the table(s) {', '.join(unusable)}"
+    if not cached_paths:
+        return None, "its entry has no tables"
+    return _Entry(cached_paths, messages, notes), ""
 
 
 def _publish(
@@ -337,6 +675,7 @@ def _publish(
     adapter: plugins.TraceAdapter,
     ingested_paths: dict[str, pathlib.Path],
     messages: list[str],
+    notes: list[dict[str, Any]],
     stage_dir: pathlib.Path,
     target_dir: pathlib.Path,
 ) -> dict[str, pathlib.Path]:
@@ -364,6 +703,7 @@ def _publish(
                 "sources": [str(path) for path in artifact.paths],
                 "tables": file_names,
                 "warnings": messages,
+                "notes": notes,
             },
             option=orjson.OPT_INDENT_2,
         )

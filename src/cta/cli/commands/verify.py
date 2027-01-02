@@ -8,6 +8,7 @@ from typing import Annotated
 from rich import table
 import typer
 
+from cta.cli import options
 from cta.cli import output
 
 
@@ -38,13 +39,17 @@ def verify_equivalence_command(
     """
     from cta.aspects.distributed import equivalence
 
-    verdict = equivalence.verify_chakra_goal_equivalence(
-        chakra_trace,
-        goal_schedule,
-        collective_algorithm=collective_algorithm,
-        rel_tol=rel_tol,
-        cache_dir=cache_dir,
-    )
+    try:
+        verdict = equivalence.verify_chakra_goal_equivalence(
+            chakra_trace,
+            goal_schedule,
+            collective_algorithm=collective_algorithm,
+            rel_tol=rel_tol,
+            cache_dir=cache_dir,
+        )
+    except output.COMMAND_ERRORS as exc:
+        output.print_error(exc)
+        raise typer.Exit(code=2) from exc
     checks_table = table.Table(title="Chakra-ET <-> GOAL Equivalence Check")
     for column in ("check", "expected", "observed", "rel_error", "passed"):
         checks_table.add_column(
@@ -70,4 +75,6 @@ def verify_equivalence_command(
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta verify-equivalence`` to the application."""
-    app.command("verify-equivalence")(verify_equivalence_command)
+    app.command("verify-equivalence")(
+        options.logged(verify_equivalence_command)
+    )

@@ -7,10 +7,14 @@ import pathlib
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 
 def _read_cpu_table(
@@ -110,10 +114,12 @@ class CpuAspect(plugins.Aspect):
             }
             trial_funcs: list[pl.DataFrame] = []
             trial_modules: list[pl.DataFrame] = []
+            without_functions: list[int] = []
 
-            for table_paths in tables[group.group_id]:
+            for index, table_paths in enumerate(tables[group.group_id]):
                 df = _read_cpu_table(table_paths, config)
                 if df.is_empty():
+                    without_functions.append(index)
                     continue
                 # Divide by all observed ranks, including those missing a name.
                 ranks = df["rank"].n_unique()
@@ -179,6 +185,9 @@ class CpuAspect(plugins.Aspect):
                 trial_modules.append(by_mod)
 
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_functions, "no CPU functions"
+            )
             func_totals.append(
                 _mean_over_trials(
                     trial_funcs,

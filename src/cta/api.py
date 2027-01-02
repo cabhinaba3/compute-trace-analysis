@@ -16,10 +16,13 @@ from typing import Any
 import polars as pl
 
 from cta import engine
+from cta import log
 from cta import models
 from cta import plugins
 from cta.ingest import cache
 from cta.ingest import discovery
+
+_log = log.get_logger(__name__)
 
 
 def _config(
@@ -69,7 +72,7 @@ def _with_distinct_labels(
     has_distinct_ids = len({g.group_id for g in groups}) == len(groups)
     if has_distinct_labels and has_distinct_ids:
         return groups
-    return [
+    renamed = [
         dataclasses.replace(
             group,
             label=group.label if has_distinct_labels else f"{group.label}_{i}",
@@ -77,6 +80,14 @@ def _with_distinct_labels(
         )
         for i, group in enumerate(groups)
     ]
+    if not has_distinct_labels:
+        _log.info(
+            "groups.relabelled",
+            "two inputs have the same label, so each got a number",
+            old_labels=[group.label for group in groups],
+            new_labels=[group.label for group in renamed],
+        )
+    return renamed
 
 
 def analyze(
@@ -193,6 +204,13 @@ def compare(
             metric is not reported and ``allow_missing_gates`` is False.
     """
     sources = [baseline, candidate, *others]
+    if labels and len(labels) != len(sources):
+        _log.warning(
+            "groups.label_count",
+            "not as many labels as inputs; they are used in order",
+            label_count=len(labels),
+            input_count=len(sources),
+        )
     groups = [
         discovery.resolve_trial_group(
             source, label=(labels[i] if labels and i < len(labels) else None)

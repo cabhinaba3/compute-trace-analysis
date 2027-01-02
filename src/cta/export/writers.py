@@ -12,10 +12,13 @@ from collections.abc import Callable, Iterable
 import pathlib
 from typing import TYPE_CHECKING
 
+from cta import log
 from cta import plugins
 
 if TYPE_CHECKING:
     from cta import models
+
+_log = log.get_logger(__name__)
 
 Writer = Callable[["models.Report", pathlib.Path], dict[str, pathlib.Path]]
 
@@ -100,5 +103,10 @@ def write_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, pathlib.Path] = {}
     for name in names:
-        written.update(WRITERS[name](report, out_dir))
+        with _log.debug_span(
+            "export.write", "export", file_format=name, folder=out_dir
+        ) as span:
+            files = WRITERS[name](report, out_dir)
+            span.set(files=len(files))
+        written.update(files)
     return written

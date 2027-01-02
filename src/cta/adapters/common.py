@@ -7,8 +7,9 @@ reading the rank out of a per-rank file name.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence, Set
 import gzip
+import itertools
 import pathlib
 import re
 import zlib
@@ -74,11 +75,180 @@ def infer_rank(path: pathlib.Path, fallback: int) -> int:
     Returns:
         The encoded rank, else ``fallback``.
     """
+    return rank_and_source(path, fallback)[0]
+
+
+def rank_and_source(path: pathlib.Path, fallback: int) -> tuple[int, str]:
+    """Returns what ``infer_rank`` returns, and where the rank comes from.
+
+    Args:
+        path: The trace file.
+        fallback: The file's place among the files of the artifact.
+
+    Returns:
+        The rank, and ``"name"`` or ``"position"``.
+    """
     match = _RANK_RE.search(path.name) or _ET_RANK_RE.search(path.name)
-    if match is None:
-        return fallback
-    rank = int(match.group(1))
-    return rank if rank <= _MAX_RANK else fallback
+    if match is not None and int(match.group(1)) <= _MAX_RANK:
+        return int(match.group(1)), "name"
+    return fallback, "position"
+
+
+def note_ranks(
+    placed: Sequence[tuple[pathlib.Path, int, str]],
+    sizes: Iterable[int] | None = None,
+    steps: Iterable[Set[int]] | None = None,
+) -> set[int]:
+    """Notes which rank each file got, and what looks wrong about it.
+
+    Warns about files with the same rank, see ``warn_shared_ranks``.
+
+    Args:
+        placed: Each trace file, its first rank, and whether that comes from
+            the ``"trace"``, the file's ``"name"`` or its ``"position"``. A
+            file that was given twice is in the list twice.
+        sizes: The number of ranks in each file, if that can be more than one.
+        steps: The step numbers in each file, if the format has them.
+
+    Returns:
+        The ranks of all files.
+    """
+    held = [
+        (path.name, set(range(rank, rank + size)))
+        for (path, rank, _), size in zip(
+            placed, sizes or itertools.repeat(1), strict=False
+        )
+    ]
+    numbers = set[int]().union(*(own for _, own in held))
+    cache.debug_note(
+        "ranks.assigned",
+        "%d rank(s) in %d file(s)",
+        len(numbers),
+        len(placed),
+        file_ranks=[
+            {"name": name, "ranks": sorted(own), "source": source}
+            for (name, own), (*_, source) in zip(held, placed, strict=True)
+        ],
+    )
+    if len(placed) < 2:
+        return numbers
+    guessed = sum(source == "position" for *_, source in placed)
+    if guessed:
+        cache.note(
+            "ranks.guessed",
+            "%d of %d files don't say their rank, so it follows from their "
+            "place in the list of files",
+            guessed,
+            len(placed),
+        )
+    note_missing_ranks(numbers)
+    warn_shared_ranks(
+        (name, own, numbers_of_steps)
+        for (name, own), numbers_of_steps in zip(
+            held, steps or itertools.repeat(frozenset[int]()), strict=False
+        )
+    )
+    return numbers
+
+
+def note_missing_ranks(ranks: Set[int]) -> None:
+    """Notes the gaps in the rank numbers, which are files left out.
+
+    Args:
+        ranks: The ranks that were read.
+    """
+    missing = max(ranks, default=-1) + 1 - len(ranks)
+    if missing > 0:
+        gaps = (rank for rank in itertools.count() if rank not in ranks)
+        cache.note(
+            "ranks.missing",
+            "nothing for %d of the ranks up to %d",
+            missing,
+            max(ranks),
+            ranks=list(itertools.islice(gaps, min(missing, 100))),
+        )
+
+
+def warn_shared_ranks(
+    files: Iterable[tuple[str, Set[int], Set[int]]],
+) -> bool:
+    """Warns about files with the same rank: often two runs in one folder.
+
+    Files of one rank with different steps are parts of one run, such as those
+    of a PyTorch schedule that repeats, and give no warning.
+
+    Args:
+        files: The name of each file, its ranks and its step numbers, which
+            are empty if they are unknown.
+
+    Returns:
+        Whether there was something to warn about.
+    """
+    seen: dict[int, tuple[str, set[int]]] = {}
+    shared: dict[int, str] = {}
+    for name, ranks, steps in files:
+        for rank in ranks:
+            if rank not in seen:
+                seen[rank] = name, set(steps)
+                continue
+            first, earlier = seen[rank]
+            if not steps or not earlier or steps & earlier:
+                shared.setdefault(rank, first)
+            earlier |= steps
+    if shared:
+        rank = min(shared)
+        cache.warn(
+            f"{shared[rank]}: {len(shared)} rank(s) have more than one file, "
+            f"such as rank {rank}; the files of a rank are read as one run, "
+            "so give separate runs as separate inputs."
+        )
+    return bool(shared)
+
+
+def note_gpu_work(
+    kernels: pl.DataFrame,
+    steps: pl.DataFrame,
+    ranks: Iterable[int],
+    unlaunched: int,
+) -> None:
+    """Notes the GPU work that is missing or hard to assign to a step.
+
+    Args:
+        kernels: The ``kernels`` table of all ranks.
+        steps: The ``steps`` table of all ranks.
+        ranks: The ranks that were read.
+        unlaunched: The number of kernels and copies without a launch time.
+    """
+    cache.debug_note(
+        "steps.found",
+        "%d step range(s)",
+        steps.height,
+        different_numbers=steps["step"].n_unique(),
+        rank_count=steps["rank"].n_unique(),
+    )
+    if unlaunched:
+        cache.note(
+            "steps.no_launch",
+            "%d kernels and copies have no launch time, so they get the step "
+            "in which they started",
+            unlaunched,
+        )
+    outside = int((kernels["step"] < 0).sum())
+    if outside:
+        cache.note(
+            "steps.outside",
+            "%d of %d kernels and copies were launched outside every step",
+            outside,
+            kernels.height,
+        )
+    idle = sorted(set(ranks) - set(kernels["rank"].unique().to_list()))
+    if idle:
+        cache.note(
+            "ranks.without_gpu_work",
+            "%d rank(s) have no kernels or copies",
+            len(idle),
+            ranks=idle,
+        )
 
 
 def sort_paths(paths: Iterable[pathlib.Path]) -> list[pathlib.Path]:

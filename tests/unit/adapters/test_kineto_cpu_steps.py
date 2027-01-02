@@ -10,6 +10,7 @@ import polars as pl
 import pytest
 
 import cta
+from cta import log
 from cta import models
 from cta import table_schemas
 from cta.adapters.kineto import reader
@@ -71,7 +72,8 @@ def test_runtime_calls_of_an_unmarked_trace_are_all_in_step_zero(
     trace = tmp_path / "trace.json"
     trace.write_text(json.dumps({"traceEvents": events}))
     artifact = models.TraceArtifact(format="kineto", paths=(trace,))
-    written = reader.KinetoAdapter().ingest(artifact, tmp_path / "out")
+    with pytest.warns(log.CtaWarning, match="no ProfilerStep markers"):
+        written = reader.KinetoAdapter().ingest(artifact, tmp_path / "out")
     assert pl.read_parquet(written["steps"])["step"].to_list() == [0]
     calls = pl.read_parquet(written["runtime_calls"])
     assert calls["step"].to_list() == [0, 0]

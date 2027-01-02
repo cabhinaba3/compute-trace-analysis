@@ -200,7 +200,7 @@ def _read_programs(path: pathlib.Path | None) -> _hlo.Programs:
     return _hlo.Programs({}, None)
 
 
-@plugins.register_adapter("jax", version="2.7")
+@plugins.register_adapter("jax", version="2.8")
 class JaxAdapter:
     """Reads JAX profiler traces into kernels, steps and runtime tables.
 
@@ -210,7 +210,7 @@ class JaxAdapter:
     """
 
     format_name = "jax"
-    version = "2.7"
+    version = "2.8"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file is a JAX/XProf or Perfetto profiler trace.
@@ -265,9 +265,24 @@ class JaxAdapter:
         net_frames: list[pl.DataFrame] = []
         call_frames: list[pl.DataFrame] = []
         runtime_by_name: dict[str, list[int]] = {}
-        for rank, path in enumerate(select_sources(artifact.paths)):
+        sources = select_sources(artifact.paths)
+        cache.debug_note(
+            "jax.sources",
+            "reading %d of %d file(s), one per host",
+            len(sources),
+            len(artifact.paths),
+            names=[path.name for path in sources],
+        )
+        without_xplane: list[str] = []
+        op_count = unlaunched = 0
+        op_ns = 0.0
+        for rank, path in enumerate(sources):
             columns = _parser.read_jax(str(path))
-            programs = _read_programs(_find_xplane(path, artifact.paths))
+            op_count += len(columns["op_start"])
+            op_ns += float((columns["op_end"] - columns["op_start"]).sum())
+            unlaunched += int((columns["op_launch_ns"] < 0).sum())
+            xplane = _find_xplane(path, artifact.paths)
+            programs = _read_programs(xplane)
             shard_kernels, shard_steps, shard_net, shard_calls = _ingest_shard(
                 columns, rank, path.name, runtime_by_name, programs
             )
@@ -277,6 +292,8 @@ class JaxAdapter:
                 step_frames.append(shard_steps)
             if shard_net.height:
                 net_frames.append(shard_net)
+                if xplane is None:
+                    without_xplane.append(path.name)
             if shard_calls.height:
                 call_frames.append(shard_calls)
         kernels = (
@@ -306,6 +323,25 @@ class JaxAdapter:
             ],
             schema=table_schemas.RUNTIME,
         )
+        common.note_gpu_work(kernels, steps, range(len(sources)), unlaunched)
+        if kernels.height < op_count:
+            kept_ns = float(kernels["duration_ns"].sum())
+            cache.note(
+                "jax.ops_dropped",
+                "%d of %d device ops belong to no step, such as compilation, "
+                "and are left out",
+                op_count - kernels.height,
+                op_count,
+                time_share_pct=round(100 * (1 - kept_ns / max(op_ns, 1)), 1),
+            )
+        if without_xplane:
+            cache.note(
+                "jax.no_xplane",
+                "%d host(s) have no xplane.pb, so their collectives have no "
+                "message size or group",
+                len(without_xplane),
+                names=without_xplane[:10],
+            )
         return common.write_tables(
             out_dir,
             {
@@ -594,6 +630,13 @@ def _ingest_shard(
             columns["exec_start"],
             columns["exec_end"],
         )
+        if not step_spans:
+            cache.note(
+                "jax.one_step",
+                "no step markers and no module executions, so the whole trace "
+                "is one step",
+                name=source,
+            )
 
     step_columns: dict[str, Any]
     if step_spans or not row_count:
@@ -782,6 +825,13 @@ def _infer_module_steps(
         execution
         for execution in known_executions
         if execution[0] == busiest_module
+    )
+    cache.debug_note(
+        "jax.steps_guessed",
+        "no step markers, so %d execution(s) of a module are the steps",
+        len(busiest_executions),
+        hlo_module=busiest_module,
+        other_modules=len(device_ns_by_module) - 1,
     )
     return [
         (step, start_ns, end_ns)

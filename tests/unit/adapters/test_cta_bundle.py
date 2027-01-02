@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 import cta
+from cta import log
 from cta import table_schemas
 from cta.adapters.cta import reader as cta_reader
 from cta.ingest import cache
@@ -19,6 +20,7 @@ from cta.profiling import recorder as recorder_mod
 from cta.viz import context as viz_context
 from tests._fixtures import jtop as jtop_fixture
 from tests._fixtures import kineto as kineto_fixture
+from tests._fixtures import logs
 from tests._fixtures import ncu as ncu_fixture
 from tests._fixtures import nsys as nsys_fixture
 from tests._fixtures import trtexec as trtexec_fixture
@@ -119,7 +121,8 @@ def test_detect_and_ingest_single_and_multi_manifest(
         format="cta", paths=(manifest_a, manifest_b), world_size=2
     )
     multi_out = tmp_path / "multi_out"
-    multi_tables = adapter.ingest(multi_artifact, multi_out)
+    with pytest.warns(log.CtaWarning, match="1 rank.* more than one file"):
+        multi_tables = adapter.ingest(multi_artifact, multi_out)
     single_rows = pl.read_parquet(bundle_a / "tables" / "steps.parquet").height
     multi_rows = pl.read_parquet(multi_tables["steps"]).height
     assert multi_rows == 2 * single_rows
@@ -518,3 +521,12 @@ def test_plot_sources_do_not_depend_on_the_cache_directory_name(
     assert frames[cache_name].keys() == frames["cache1"].keys()
     for source, frame in frames["cache1"].items():
         assert frames[cache_name][source].equals(frame), source
+
+
+def test_profiling_logs_what_the_adapter_notes(tmp_path: pathlib.Path) -> None:
+    trace = kineto_fixture.write_trace(tmp_path / "t.json")
+    with logs.recorded() as records:
+        base.ingest_with_adapter("kineto", [trace], tmp_path / "tables")
+    (ranks,) = records.of("ranks.assigned")
+    assert ranks["logger"] == "cta.adapters.kineto.reader"
+    assert "from_cache" not in ranks["data"]

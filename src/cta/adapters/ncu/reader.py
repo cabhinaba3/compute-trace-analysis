@@ -28,6 +28,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import time
 from typing import Any
 
 import polars as pl
@@ -37,6 +38,7 @@ from cta import models
 from cta import plugins
 from cta.adapters import common
 from cta.analysis import alignment
+from cta.ingest import cache
 
 NCU_SCHEMA = pl.Schema(
     {
@@ -426,6 +428,8 @@ def _rows_from_report(
     kernel_rows: list[dict[str, Any]] = []
     finding_rows: list[dict[str, Any]] = []
     kernel_id = 0
+    unreadable = 0
+    rule_errors: list[str] = []
     for range_index in range(ctx.num_ranges()):
         profile_range = ctx.range_by_idx(range_index)
         for action_index in range(profile_range.num_actions()):
@@ -438,11 +442,13 @@ def _rows_from_report(
                 _metric_names: set[str] = metric_names,
             ) -> float | None:
                 """Returns a metric of the bound action; None if absent/NaN."""
+                nonlocal unreadable
                 if name not in _metric_names:
                     return None
                 try:
                     value = float(_action.metric_by_name(name).as_double())
                 except (TypeError, ValueError, RuntimeError):
+                    unreadable += 1
                     return None
                 return value if value == value else None  # NaN -> None
 
@@ -456,13 +462,30 @@ def _rows_from_report(
             )
             try:
                 rules = action.rule_results_as_dicts()
-            except Exception:
+            except Exception as exc:
                 # Rule evaluation is best-effort; metrics are the primary
                 # data.
                 rules = []
+                rule_errors.append(type(exc).__name__)
             for rule in rules:
                 finding_rows.append(_finding_row(kernel_id, kernel_name, rule))
             kernel_id += 1
+    if rule_errors:
+        cache.note(
+            "ncu.rules_failed",
+            "the rules of %d of %d kernel(s) failed, so they have no findings",
+            len(rule_errors),
+            kernel_id,
+            name=path.name,
+            errors=sorted(set(rule_errors)),
+        )
+    if unreadable:
+        cache.debug_note(
+            "ncu.metrics_unreadable",
+            "%d metric value(s) can't be read and count as missing",
+            unreadable,
+            name=path.name,
+        )
     return kernel_rows, finding_rows
 
 
@@ -492,12 +515,19 @@ def _read_csv_text(path: pathlib.Path) -> str:
         if not ncu_executable:
             sibling_path = path.with_suffix(".csv")
             if sibling_path.exists():
+                cache.note(
+                    "ncu.sibling_csv",
+                    "neither ncu_report nor ncu was found, so the .csv next to "
+                    "the report is read",
+                    name=sibling_path.name,
+                )
                 return sibling_path.read_text(encoding="utf-8", errors="ignore")
             raise RuntimeError(
                 f"Cannot read '{path.name}': install the reader with pip "
                 "install 'compute-trace-analysis[ncu]', put the 'ncu' CLI on "
                 f"PATH, or provide '{sibling_path.name}'."
             )
+        start = time.perf_counter()
         completed = subprocess.run(
             [
                 ncu_executable,
@@ -513,6 +543,13 @@ def _read_csv_text(path: pathlib.Path) -> str:
             capture_output=True,
             text=True,
             timeout=_CONVERTER_TIMEOUT_S,
+        )
+        cache.note(
+            "ncu.export",
+            "converted the report to CSV",
+            name=path.name,
+            tool=pathlib.Path(ncu_executable).name,
+            dur_ms=round(1e3 * (time.perf_counter() - start), 3),
         )
         return completed.stdout
     return path.read_text(encoding="utf-8", errors="ignore")
@@ -572,11 +609,14 @@ def _rows_from_tall_csv(
     unit_col = header.index("Metric Unit") if "Metric Unit" in header else None
     last_needed_col = max(kernel_col, metric_name_col, metric_value_col, id_col)
     metric_values_by_kernel: dict[tuple[str, str], dict[str, float]] = {}
+    short = not_numeric = 0
     for row in body:
         if len(row) <= last_needed_col:
+            short += 1
             continue
         value = _to_float(row[metric_value_col])
         if value is None:
+            not_numeric += 1
             continue
         if unit_col is not None and len(row) > unit_col:
             value *= _SCALE_BY_UNIT.get(row[unit_col].strip(), 1.0)
@@ -584,6 +624,13 @@ def _rows_from_tall_csv(
             (row[id_col], row[kernel_col]), {}
         )
         metric_values.setdefault(row[metric_name_col].strip(), value)
+    cache.debug_note(
+        "ncu.csv",
+        "read %d CSV row(s), one metric per row",
+        len(body),
+        too_short=short,
+        not_numeric=not_numeric,
+    )
     return [
         _kernel_row(kernel_id, kernel_name, metric_values)
         for kernel_id, ((_, kernel_name), metric_values) in enumerate(
@@ -617,6 +664,11 @@ def _rows_from_wide_csv(
         None,
     )
     if name_col is None:
+        cache.note(
+            "ncu.csv_without_names",
+            "the CSV has no column with kernel names, so nothing is read",
+            columns=header[:10],
+        )
         return []
     id_col = header.index("ID") if "ID" in header else None
     units: list[str] | None = None
@@ -655,7 +707,7 @@ def _rows_from_wide_csv(
 # Adapter.
 
 
-@plugins.register_adapter("ncu", version="2.2")
+@plugins.register_adapter("ncu", version="2.3")
 class NcuAdapter:
     """Reads Nsight Compute reports and CSV exports into per-kernel metrics.
 
@@ -665,7 +717,7 @@ class NcuAdapter:
     """
 
     format_name = "ncu"
-    version = "2.2"
+    version = "2.3"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file is an Nsight Compute report or CSV export.
@@ -709,6 +761,7 @@ class NcuAdapter:
         kernel_rows: list[dict[str, Any]] = []
         finding_rows: list[dict[str, Any]] = []
         next_id = 0
+        without_rules = 0
         for path in sorted(artifact.paths):
             report_findings: list[dict[str, Any]] = []
             if path.suffix.lower() in _REPORT_SUFFIXES:
@@ -717,8 +770,10 @@ class NcuAdapter:
                 except ImportError:
                     # No ncu_report: use the CLI or sibling CSV.
                     report_kernels = _rows_from_csv(_read_csv_text(path))
+                    without_rules += 1
             else:
                 report_kernels = _rows_from_csv(_read_csv_text(path))
+                without_rules += 1
 
             # IDs are local to each file and can be sparse. Move findings
             # with their kernels so the two tables still join on kernel_id.
@@ -749,6 +804,15 @@ class NcuAdapter:
         else:
             kernels = pl.DataFrame(schema=NCU_SCHEMA)
         findings = pl.DataFrame(finding_rows, schema=FINDINGS_SCHEMA)
+        if without_rules:
+            cache.note(
+                "ncu.no_rules",
+                "%d of %d file(s) are read as CSV, which has no rule findings",
+                without_rules,
+                len(artifact.paths),
+            )
+        if not kernel_rows:
+            cache.note("ncu.no_kernels", "the files have no kernels")
         return common.write_tables(
             out_dir,
             {

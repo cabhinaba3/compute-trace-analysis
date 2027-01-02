@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta import table_schemas
@@ -154,7 +155,8 @@ def test_coalesced_kernel_takes_the_sizes_of_its_cpu_record(
     artifact = models.TraceArtifact(
         format="kineto", paths=(trace,), world_size=1
     )
-    paths = reader.KinetoAdapter().ingest(artifact, tmp_path / "o")
+    with pytest.warns(log.CtaWarning, match="no ProfilerStep markers"):
+        paths = reader.KinetoAdapter().ingest(artifact, tmp_path / "o")
     ops = pl.read_parquet(paths["network_ops"]).sort("start_ns")
     assert ops["op"].to_list() == ["allgather"] * 4
     assert ops["bytes"].to_list() == [64000, 64000, 64000, 0]

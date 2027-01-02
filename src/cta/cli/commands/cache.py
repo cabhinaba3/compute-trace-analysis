@@ -7,6 +7,7 @@ from typing import Annotated
 
 import typer
 
+from cta.cli import options
 from cta.cli import output
 
 cache_app = typer.Typer(
@@ -14,11 +15,21 @@ cache_app = typer.Typer(
 )
 
 
+@cache_app.callback()
+def _group(
+    ctx: typer.Context,
+    verbose: options.Verbose = 0,
+    log_level: options.LogLevel = None,
+    log_file: options.LogFile = None,
+) -> None:
+    """Declares the options that ``cta cache`` takes before a command."""
+    options.collect(ctx, verbose, log_level, log_file)
+
+
 # The two commands below have no docstring on purpose: Typer would show it as
 # their --help text, which is currently empty.
 
 
-@cache_app.command("status")
 def cache_status(
     cache_dir: Annotated[
         pathlib.Path, typer.Option("--cache-dir")
@@ -34,7 +45,6 @@ def cache_status(
     )
 
 
-@cache_app.command("clear")
 def cache_clear(
     cache_dir: Annotated[
         pathlib.Path, typer.Option("--cache-dir")
@@ -51,4 +61,6 @@ def cache_clear(
 
 def register(app: typer.Typer) -> None:
     """Adds the ``cta cache`` command group to the application."""
+    cache_app.command("status")(options.logged(cache_status))
+    cache_app.command("clear")(options.logged(cache_clear))
     app.add_typer(cache_app, name="cache")

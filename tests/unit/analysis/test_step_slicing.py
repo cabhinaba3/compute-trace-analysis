@@ -313,7 +313,6 @@ def test_rows_of_one_number_that_overlap_are_one_step(
     ("warmup_steps", "ranks", "skipped"),
     [(0, None, 0), (2, None, 2), (3, None, 0), (1, (1,), 1), (2, (1,), 0)],
 )
-@pytest.mark.filterwarnings("ignore:--warmup-steps:RuntimeWarning")
 def test_warmup_is_skipped_only_if_a_rank_has_more_steps(
     warmup_steps: int, ranks: tuple[int, ...] | None, skipped: int
 ) -> None:

@@ -14,6 +14,7 @@ import pytest
 
 from cta import plugins
 from cta.viz import registry as viz_registry
+from tests._fixtures import logs
 
 _TWO_THREADS = """
 import faulthandler
@@ -520,3 +521,61 @@ def test_builtin_registries_list_every_builtin_plugin() -> None:
         "cprofile",
         "perf",
     } <= set(plugins.PROFILERS)
+
+
+def test_plugin_import_is_logged_with_its_package(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(
+        tmp_path, monkeypatch, entry_points={"cta_test_plugin": ""}
+    )
+    with logs.recorded() as records:
+        registry.load()
+    loaded = [
+        r["data"]
+        for r in records.of("plugins.load")
+        if r["data"]["module"] == "cta_test_plugin"
+    ]
+    assert [data["package"] for data in loaded] == ["cta-test 1.0"]
+
+
+@pytest.mark.filterwarnings("error")
+def test_plugin_of_a_package_without_metadata_still_loads(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(
+        tmp_path,
+        monkeypatch,
+        entry_points={"cta_test_plugin": 'REGISTRY.register("name", "value")'},
+    )
+    (tmp_path / "cta_test-1.0.dist-info" / "METADATA").unlink()
+    with logs.recorded() as records:
+        assert dict(registry) == {"name": "value"}
+    assert records.of("plugins.load")
+
+
+def test_third_party_lists_plugins_and_what_they_replace(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builtin = """
+def make(name):
+    return type(name, (), {"__module__": "cta.adapters.demo"})
+REGISTRY.register("kept", make("Kept"), module=__name__)
+REGISTRY.register("replaced", make("Replaced"), module=__name__)
+"""
+    plugin = """
+class New:
+    pass
+REGISTRY.register("replaced", New)
+REGISTRY.register("new", New)
+"""
+    registry = _registry(
+        tmp_path,
+        monkeypatch,
+        builtins={"cta_test_builtin": builtin},
+        entry_points={"cta_test_plugin": plugin},
+    )
+    assert registry.third_party() == {
+        "replaced": "cta_test_plugin (replaces the built-in)",
+        "new": "cta_test_plugin",
+    }

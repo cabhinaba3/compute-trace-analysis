@@ -68,6 +68,7 @@ def _make_sample_bundle(
     return out_dir
 
 
+@pytest.mark.filterwarnings("ignore:--warmup-steps:RuntimeWarning")
 @pytest.mark.parametrize(("warmup_steps", "max_steps"), [(10, 10), (200, None)])
 def test_energy_per_query_uses_the_whole_run(
     tmp_path: pathlib.Path, warmup_steps: int, max_steps: int | None

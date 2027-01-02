@@ -10,6 +10,7 @@ import pathlib
 from typing import Any, TYPE_CHECKING
 
 from cta import _optional
+from cta import log
 from cta.viz import context
 from cta.viz import registry as viz_registry
 
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 
     from cta import models
     from cta.viz import ir
+
+_log = log.get_logger(__name__)
 
 
 def build_chart(
@@ -46,7 +49,13 @@ def build_chart(
     """
     plot_kind = viz_registry.get_kind(kind)
     resolved = viz_registry.resolve_options(plot_kind, options or {})
-    chart = plot_kind.build(ctx, resolved)
+    with _log.debug_span(
+        "plot.build",
+        "plot data",
+        kind=plot_kind.name,
+        module=plot_kind.build.__module__,
+    ):
+        chart = plot_kind.build(ctx, resolved)
     if resolved.get("title"):
         chart.title = resolved["title"]
         if len(chart.panels) == 1:
@@ -104,11 +113,12 @@ def render_chart(
     _optional.require("matplotlib", extra="viz", purpose="rendering plots")
     import matplotlib.pyplot as plt
 
-    fig = to_matplotlib(chart, options, style)
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(path, dpi=dpi, bbox_inches="tight")
-        plt.close(fig)
+    with _log.debug_span("plot.draw", "drawing", file=path):
+        fig = to_matplotlib(chart, options, style)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(path, dpi=dpi, bbox_inches="tight")
+            plt.close(fig)
     return fig
 
 

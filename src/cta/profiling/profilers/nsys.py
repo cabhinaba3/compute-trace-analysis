@@ -3,28 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import os
 import pathlib
-import shutil
 
 from cta import plugins
 from cta.profiling import base
-
-
-def _find_nsys(ctx: base.ProfilerContext) -> str:
-    """Returns the ``nsys`` executable path or raises ``RuntimeError``."""
-    exe = (
-        ctx.options.get("executable")
-        or shutil.which("nsys")
-        or os.environ.get("NSYS_PATH")
-        or os.environ.get("NSYS")
-    )
-    if not exe:
-        raise RuntimeError(
-            "Cannot run 'nsys' profiler: 'nsys' executable not found on PATH "
-            "(set NSYS_PATH or pass --opt executable=/path/to/nsys)."
-        )
-    return str(exe)
 
 
 @plugins.register_profiler("nsys")
@@ -43,13 +25,23 @@ class NsysProfiler:
     name = "nsys"
     version = "1.0"
     modes = ("subprocess",)
+    option_names = (
+        "trace",
+        "export_sqlite",
+        "sample",
+        "gpu_metrics",
+        "cuda_memory",
+        "executable",
+    )
     description = "NVIDIA Nsight Systems timeline profiler (nsys profile)"
 
     def build_command(
         self, command: Sequence[str], ctx: base.ProfilerContext
     ) -> list[str]:
         """Builds the ``nsys profile`` command wrapping ``command``."""
-        nsys_exe = _find_nsys(ctx)
+        nsys_exe = base.find_tool(
+            "nsys", "nsys", ctx.options, "NSYS_PATH", "NSYS"
+        )
         out_prefix = ctx.raw_dir / "trace"
         trace = str(ctx.options.get("trace", "cuda,nvtx,osrt"))
         cmd = [

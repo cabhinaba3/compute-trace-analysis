@@ -6,10 +6,14 @@ import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 # Lower-cased call-name patterns of the lock/sync and sleep/poll families.
 _LOCK_CALL_PATTERN = "mutex|cond|rwlock|sem|futex|spin"
@@ -63,16 +67,19 @@ class OsRuntimeAspect(plugins.Aspect):
                 "osrt_calls": [],
             }
             trial_calls: list[pl.DataFrame] = []
-            for table_paths in tables[group.group_id]:
+            without_calls: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 osrt_path = (
                     table_paths.get("nsys.osrt")
                     or table_paths.get("cta.osrt")
                     or table_paths.get("osrt")
                 )
                 if osrt_path is None:
+                    without_calls.append(index)
                     continue
                 osrt_calls = cache.read_table(osrt_path)
                 if osrt_calls.is_empty():
+                    without_calls.append(index)
                     continue
                 metric_values["total_osrt_ms"].append(
                     float(osrt_calls["duration_ns"].to_numpy().sum() / 1e6)
@@ -106,6 +113,9 @@ class OsRuntimeAspect(plugins.Aspect):
                     )
                 )
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_calls, "no OS runtime calls"
+            )
             # Sum all shards, then divide by the same trials as the summary.
             call_totals.append(
                 pl.concat(trial_calls)

@@ -175,9 +175,10 @@ def test_cpu_means_include_trials_missing_a_function(
     other = _make_cpu_bundle(
         tmp_path, "other", [("run", "main", 1, 1_000_000, 1_000_000, 0, 1)]
     )
-    report = cta.analyze(
-        [cold, warm, other], ranks=[0], cache_dir=tmp_path / ".cache"
-    )
+    with pytest.warns(RuntimeWarning, match="cold #2: --ranks asks for 0"):
+        report = cta.analyze(
+            [cold, warm, other], ranks=[0], cache_dir=tmp_path / ".cache"
+        )
     funcs = report.to_polars("cpu", table="by_function").sort("name")
     assert funcs["cold"].to_list() == [15, 10]
     assert funcs["cold_count"].to_list() == [1.5, 3]
@@ -359,9 +360,14 @@ def test_cpu_counts_stay_float_when_rank_filter_empties_a_group(
 ) -> None:
     left = _make_cpu_bundle(tmp_path, "left", [("f", "a", 1, 10, 10, 0, 2)])
     right = _make_cpu_bundle(tmp_path, "right", [("f", "b", 1, 10, 10, 0, 7)])
-    report = cta.compare(
-        left, right, ranks=[2], labels=["a", "b"], cache_dir=tmp_path / ".cache"
-    )
+    with pytest.warns(RuntimeWarning, match="b: --ranks asks for 2"):
+        report = cta.compare(
+            left,
+            right,
+            ranks=[2],
+            labels=["a", "b"],
+            cache_dir=tmp_path / ".cache",
+        )
     rows = report.to_polars("cpu", table="by_function")
     assert rows["b_count"].dtype == pl.Float64
     assert rows["b_count"].item() == 0.0

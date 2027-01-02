@@ -19,6 +19,7 @@ from cta import plugins
 from cta.adapters import common
 from cta.adapters.chakra import reader
 from cta.adapters.goal import _parser
+from cta.ingest import cache
 
 GOAL_MAGIC_COOKIE = 4223
 GOAL_MAGIC_INVALID = 2342
@@ -336,7 +337,7 @@ def _p2p_traffic(nodes: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-@plugins.register_adapter("goal", version="1.2")
+@plugins.register_adapter("goal", version="1.3")
 class GoalAdapter:
     """Reads GOAL schedules, as .goal text or SPCL txt2bin .bin binary.
 
@@ -346,7 +347,7 @@ class GoalAdapter:
     """
 
     format_name = "goal"
-    version = "1.2"
+    version = "1.3"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file is a GOAL schedule.
@@ -382,12 +383,15 @@ class GoalAdapter:
         """
         node_frames: list[pl.DataFrame] = []
         edge_frames: list[pl.DataFrame] = []
+        files: list[tuple[pathlib.Path, pl.DataFrame]] = []
+        binary = 0
         for path in sorted(artifact.paths):
+            is_binary = _is_goal_bin(path)
+            binary += is_binary
             nodes_df, edges_df = (
-                _parse_goal_bin(path)
-                if _is_goal_bin(path)
-                else parse_goal_text(path)
+                _parse_goal_bin(path) if is_binary else parse_goal_text(path)
             )
+            files.append((path, nodes_df))
             if nodes_df.height:
                 node_frames.append(nodes_df)
             if edges_df.height:
@@ -402,6 +406,19 @@ class GoalAdapter:
             pl.concat(edge_frames, how="vertical")
             if edge_frames
             else pl.DataFrame(schema=reader.EDGES_SCHEMA)
+        )
+        cache.debug_note(
+            "goal.files",
+            "%d binary and %d text schedule(s)",
+            binary,
+            len(artifact.paths) - binary,
+        )
+        common.note_missing_ranks(set(nodes["rank"].unique().to_list()))
+        common.warn_shared_ranks(
+            [
+                (path.name, set(frame["rank"].unique().to_list()), set())
+                for path, frame in files
+            ]
         )
         traffic = _p2p_traffic(nodes)
         return common.write_tables(

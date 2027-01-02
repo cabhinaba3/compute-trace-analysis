@@ -11,10 +11,12 @@ import pathlib
 import shutil
 from typing import Any
 
+from cta import log
 from cta import plugins
 from cta.profiling import _inproc_runner
 from cta.profiling import base
 
+_log = log.get_logger(__name__)
 _SCHEDULE_OPTIONS = frozenset({"wait", "warmup", "active", "repeat"})
 
 
@@ -105,6 +107,16 @@ class KinetoProfiler:
     name = "kineto"
     version = "1.0"
     modes = ("inprocess", "subprocess")
+    option_names = (
+        "activities",
+        "record_shapes",
+        "with_stack",
+        "profile_memory",
+        "wait",
+        "warmup",
+        "active",
+        "repeat",
+    )
     description = "PyTorch Kineto profiler (torch.profiler)"
 
     def build_command(
@@ -130,6 +142,15 @@ class KinetoProfiler:
         activities = _resolve_activities(
             ctx.options.get("activities"), torch_mod, torch_prof
         )
+        with log.fields(**base.rank_fields()):
+            _log.info(
+                "kineto.activities",
+                "PyTorch records %s",
+                ", ".join(getattr(a, "name", str(a)) for a in activities),
+                chosen_by=(
+                    "option" if "activities" in ctx.options else "default"
+                ),
+            )
         kwargs: dict[str, Any] = {
             "activities": activities,
             "record_shapes": bool(ctx.options.get("record_shapes", True)),
@@ -200,6 +221,13 @@ class KinetoProfiler:
     def stop(self, state: _KinetoState, ctx: base.ProfilerContext) -> None:
         """Stops ``torch.profiler.profile`` and exports the Chrome trace."""
         state.prof.__exit__(None, None, None)
+        if state.has_schedule:
+            with log.fields(**base.rank_fields()):
+                _log.info(
+                    "kineto.windows",
+                    "the windows that the schedule recorded",
+                    windows=state.exported_count,
+                )
         if not state.has_schedule or state.exported_count == 0:
             try:
                 _export_gzipped_chrome_trace(

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
+from cta import log
 from cta import models
+
+_log = log.get_logger(__name__)
 
 
 def _extract_shares(
@@ -55,11 +60,51 @@ def _classify_regime(shares: dict[str, float]) -> str:
     )
 
 
+def _log_regime(
+    group_label: str,
+    aspects: dict[str, models.AspectResult],
+    shares: dict[str, float],
+    regime: str,
+) -> None:
+    """Logs a group's regime and which aspects its shares come from."""
+    if not _log.is_enabled(logging.INFO):
+        return
+    reported_by: dict[str, list[str]] = {}
+    for aspect, result in aspects.items():
+        for name in result.scalars.get(group_label, {}):
+            if name.startswith("share_"):
+                share = name.removeprefix("share_")
+                reported_by.setdefault(share, []).append(aspect)
+    repeated = {s: names for s, names in reported_by.items() if len(names) > 1}
+    if repeated:
+        _log.info(
+            "diagnosis.shares_replaced",
+            "several aspects report these time shares; the last one counts",
+            group=group_label,
+            aspects_by_share=repeated,
+        )
+    _log.debug(
+        "diagnosis.regime",
+        "bottleneck regime, from the time shares",
+        group=group_label,
+        regime=regime,
+        shares=shares,
+    )
+
+
 def _top_shares_text(shares: dict[str, float]) -> str:
     """Formats the two largest shares as ``"<category> <pct>%, ..."``."""
     top_two = sorted(shares.items(), key=lambda item: -item[1])[:2]
     return ", ".join(
         f"{category} {share * 100:.1f}%" for category, share in top_two
+    )
+
+
+def _log_no_shares(group_label: str) -> None:
+    _log.debug(
+        "diagnosis.no_shares",
+        "no aspect reports time shares, so no bottleneck regime",
+        group=group_label,
     )
 
 
@@ -86,8 +131,10 @@ def diagnose_bottleneck_shifts(
     baseline_label = groups[0].label
     baseline_shares = _extract_shares(baseline_label, aspects)
     if not baseline_shares:
+        _log_no_shares(baseline_label)
         return []
     baseline_regime = _classify_regime(baseline_shares)
+    _log_regime(baseline_label, aspects, baseline_shares, baseline_regime)
     baseline_top = _top_shares_text(baseline_shares)
 
     if len(groups) == 1:
@@ -111,8 +158,12 @@ def diagnose_bottleneck_shifts(
         candidate_label = candidate_group.label
         candidate_shares = _extract_shares(candidate_label, aspects)
         if not candidate_shares:
+            _log_no_shares(candidate_label)
             continue
         candidate_regime = _classify_regime(candidate_shares)
+        _log_regime(
+            candidate_label, aspects, candidate_shares, candidate_regime
+        )
         candidate_top = _top_shares_text(candidate_shares)
         prefix = (
             "Regime Shift"

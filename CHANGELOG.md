@@ -2,7 +2,53 @@
 
 ## Unreleased
 
+## 0.3.0 - 2027-01-02
+
+Every command can now show or log what it did with your traces, with `-v` and `--log-file`. Mistakes in options and manifests that CTA used to ignore now give a warning or an error, so a manifest that worked with 0.2 can be refused.
+
+- A mistyped `--opt`, such as `--opt tracee=cuda`, was ignored without a word, so a long capture ran with the wrong settings. CTA now warns before the run and lists the options of the profiler. This also applies to `--sidecar-opt`, `cta.profile` and `cta.profile_command`. A profiler plugin can list its options in `option_names`; without a list it is not checked (#176).
+
+- When a profiler in `with cta.profile(..., keep_raw=True)` failed to stop and the folder already held a `raw` folder, the raw files were saved twice, in two `failed_` folders. They are now saved once (#176).
+
+- When `cta compare` got `--gate` more than once, only the last one counted, so a regression that an earlier gate should have caught passed with exit code 0. Every `--gate` now counts, and each can still hold several gates separated by commas. Two different limits for the same metric, also in one list, are now an error. Before, the last one won (#176).
+
+- `--ranks 7` on a trace with four ranks gave a table of zeros without a word. CTA now warns about each rank or device you ask for that a trace has no data for, and says which ones it has. It also warns when a device exists but not on the ranks you chose. The exit code stays the same (#176).
+
+- When several files of one run had the same rank, for example because a folder held two runs, CTA added them up as one run without a word. It now warns and names the first file and rank, unless the step numbers in the files differ, as in the files of a PyTorch `schedule` with `repeat`. This applies to Kineto, Nsight Systems, Chakra, GOAL and CTA bundles (#176).
+
+- A Kineto trace with GPU work but no `ProfilerStep` markers was treated as one step without a word, so `--warmup-steps` and `--max-steps` did nothing. CTA now warns about it, as it did for Nsight Systems and JAX traces (#176).
+
+- `cta plot` printed the warning that `--warmup-steps` is larger than the number of steps up to four times. `cta plot` and `cta compare` now print it once for each run and start it with the run's label. When a run has traces in several formats, only the one that is used is checked (#176).
+
+- A label with the name of a result column replaced data without a word. With `--labels a,delta`, the kernel tables showed the difference in the place of the second run's times. Others, such as `a,a_count`, crashed with a Polars error. Both are now an error that asks for other labels (#167).
+
+- `cta analyze 'run/*/trace.json'`, with the pattern in quotes, crashed with a Polars error. The run got the label `*`, which Polars reads as "every column". A label such as `*` or `^a.*$` given with `--labels` or in a manifest crashed too. Any such label now works. A folder in the pattern that is only a wildcard no longer names the run, so the label here is `run` (#176).
+
+- When the traces of two runs had the same file name and both lacked step markers, only one warning was printed. Each run now gets its own, which starts with the run's label in the report. This also applies to `cta.compare` in Python (#176).
+
+- `cta` printed a warning as two lines, with the path and source line of the CTA code that raised it. It is now one line, `warning: <text>`, and `--log-file` records it. Warnings from other packages look as before. The log file also gets the repeats that Python hides. In Python, CTA's warnings have the new class `cta.log.CtaWarning`, a kind of `RuntimeWarning`, so existing filters still work. Plugins raise one with `cta.log.warn` (#176).
+
+- There was no way to see what CTA did when a result was wrong, empty or slow. Every command now takes `-v` and `-vv` to show it on stderr, `--log-level` to choose the level per module, and `--log-file` to write it to a JSON lines file. `CTA_LOG` sets the level for every run. It shows which files were found or skipped and as which format, the options in force, whether each trace came from the cache or why not, the rows in each table and how many the rank, device and step options leave, which aspects ran and why the others did not, trials and metrics without data, the numbers behind each gate, plots that were skipped, plugins, times and errors. For `cta profile` it shows the profiler, the rank, the exit code and time of the program, what the profiler wrote and the tables in the bundle, also from the process that runs the program under `kineto`, `jax` and `chakra`. A program with options of the same names still needs `--` before it in `cta profile`: without it, CTA stops with an error that says so (#176).
+
+- Nothing said what a trace reader guessed or left out, such as ranks taken from the order of the files, kernels outside every step, GPU metrics that cannot be read or an old `.sqlite` used in place of a newer report. `-v` now shows this and `-vv` shows the details, also when the tables come from the cache. Adapter plugins can do the same with `cta.ingest.cache.note`. The new adapter versions are kineto 2.14, nsys 2.13, ncu 2.3, jax 2.8, chakra 1.6, chakra_host 1.7, goal 1.3, cta 1.3, trtexec_timing 1.2, trtexec_profile 1.4, trtexec_engine 1.3 and jtop 1.5, so traces are ingested again once (#176).
+
+- Plugins and notebooks had no way to log through CTA. The new `cta.log` module has event loggers, timed blocks and sessions that print the records on stderr or append them to a JSON lines file. See `docs/extending.md` (#176).
+
+- Malformed YAML or incorrectly shaped manifest groups and configuration options could produce a traceback and exit code 1. `cta compare` and `cta plot` now identify the offending key or YAML syntax position and exit with code 2. Previously tolerated forms are now rejected: strings for `ranks` or `devices` (such as `"01"`, formerly read character by character), `tags` expressed as a list of pairs, and `trials: false` alongside `path` (#153).
+
+- Missing traces and invalid export paths could print a traceback; the CLI now reports the path and exits with code 2. Unsupported report formats fail before analysis. Plotting a manifest now respects an explicit cache directory instead of ignoring it, and a profiler killed by a signal returns the shell-compatible exit code (#53).
+
+- A misplaced gate could silently disable a regression check. Unknown keys under `config` and at the top level of a manifest now raise an error, even if their value is null or they only hold a YAML anchor. Manifest gates accept percentages such as `"+5%"` just like `--gate`. Both `cta compare` and `cta plot` now reject boolean thresholds such as `true`, which used to mean 1% (#52).
+
+- Null YAML options, group IDs, labels and tags now use their defaults. Passing a trial group to `analyze` or `compare` now honors explicit labels without changing the original group. In `resolve_trial_group`, an empty label or tag mapping clears that field for every source type (#52).
+
+- Comparing manifest groups with the same label could fail with a Polars traceback. The comparison now stops before ingesting traces and names the duplicate label and the groups that use it. Manifests that ran only aspects without this problem, such as `latency` or `overlap`, also need distinct labels now (#154).
+
+- A quoted `"false"` in a YAML or TOML manifest previously turned on `allow_missing_gates`, allowing a misspelled gate metric to pass. The option now requires a boolean, and a null value still means false (#151).
+
 ## 0.2.0 - 2026-12-30
+
+The first release on PyPI. Many of the numbers CTA reports are corrected, so results can differ from 0.1.
 
 - A `.cta_cache` folder that came with someone else's files could make CTA read a Parquet file anywhere on the disk as a cached table. CTA now ignores a cache entry that points outside its own folder and reads the trace again.
 

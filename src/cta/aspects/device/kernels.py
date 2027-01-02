@@ -6,12 +6,15 @@ import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta import table_schemas
 from cta.analysis import stats
 from cta.analysis import step_slicing
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 _KERNEL_FORMATS = ("nsys", "kineto", "jax", "trtexec_timing", "cta")
 
@@ -138,12 +141,11 @@ class KernelsAspect(plugins.Aspect):
             trial_families: list[pl.DataFrame] = []
             trial_kernels: list[pl.DataFrame] = []
             trial_scopes: list[pl.DataFrame] = []
-            for table_paths in tables[group.group_id]:
-                trace_format = next(
-                    candidate
-                    for candidate in _KERNEL_FORMATS
-                    if f"{candidate}.kernels" in table_paths
-                )
+            without_kernels: list[int] = []
+            without_scopes: list[int] = []
+            n_unscoped = 0
+            for index, table_paths in enumerate(tables[group.group_id]):
+                trace_format = step_slicing.first_format(table_paths, "kernels")
                 steps_key = f"{trace_format}.steps"
                 steps_raw = (
                     cache.read_table(table_paths[steps_key])
@@ -158,6 +160,7 @@ class KernelsAspect(plugins.Aspect):
                 )
 
                 if kernels.is_empty():
+                    without_kernels.append(index)
                     for values in metric_values.values():
                         values.append(0.0)
                     continue
@@ -182,10 +185,37 @@ class KernelsAspect(plugins.Aspect):
                 trial_kernels.append(_time_by(kernels, "canonical_name"))
                 kernels = with_scope_level(kernels, config.scope_depth)
                 scoped = kernels.filter(pl.col("scope") != "")
+                n_unscoped += kernels.height - scoped.height
+                if not scoped.height:
+                    without_scopes.append(index)
                 if scoped.height:
                     trial_scopes.append(_time_by(scoped, "scope"))
 
             trials.append(metric_values)
+            if without_kernels:
+                is_partial = len(without_kernels) < len(group.trials)
+                (_log.warning if is_partial else _log.debug)(
+                    "kernels.trials_empty",
+                    "trials without kernels count as 0 in the means",
+                    group=group.label,
+                    trials=without_kernels,
+                )
+            if config.scope_depth is not None and without_scopes:
+                _log.warning(
+                    "kernels.scope_depth_ignored",
+                    "--scope-depth has no effect, because no kernel has a "
+                    "scope",
+                    group=group.label,
+                    trials=without_scopes,
+                )
+            if trial_scopes and n_unscoped:
+                _log.debug(
+                    "kernels.unscoped",
+                    "%d kernels ran outside every scope and are not in "
+                    "by_scope",
+                    n_unscoped,
+                    group=group.label,
+                )
             family_totals.append(_mean_over_trials(trial_families, "op_family"))
             kernel_totals.append(
                 _mean_over_trials(trial_kernels, "canonical_name")

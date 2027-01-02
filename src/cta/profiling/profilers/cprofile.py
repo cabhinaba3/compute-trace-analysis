@@ -81,6 +81,7 @@ class CProfileProfiler:
     name = "cprofile"
     version = "1.0"
     modes = ("inprocess", "subprocess")
+    option_names = ("builtins",)
     description = "Python stdlib deterministic CPU function profiler (cProfile)"
 
     def build_command(

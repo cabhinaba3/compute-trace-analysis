@@ -6,10 +6,14 @@ import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 # Engine-layer precisions counted as low precision.
 _LOW_PRECISIONS = ["INT8", "FP8", "FP16", "BF16"]
@@ -73,7 +77,8 @@ class LayerFusionAspect(plugins.Aspect):
             }
             trial_layers: list[pl.DataFrame] = []
             trial_precisions: list[pl.DataFrame] = []
-            for table_paths in tables[group.group_id]:
+            without_times: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 profile_path = (
                     table_paths.get("trtexec_profile.trt_profile")
                     or table_paths.get("cta.trt_profile")
@@ -103,6 +108,8 @@ class LayerFusionAspect(plugins.Aspect):
                         float(profile_layers["avg_ms"].to_numpy().sum())
                     )
                     trial_layers.append(profile_layers.select("name", "avg_ms"))
+                else:
+                    without_times.append(index)
                 base_layers = (
                     engine_layers if engine_layers.height else profile_layers
                 )
@@ -130,6 +137,9 @@ class LayerFusionAspect(plugins.Aspect):
                     )
 
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_times, "not every layer has a time"
+            )
             layer_totals.append(
                 pl.concat(trial_layers)
                 .group_by("name")

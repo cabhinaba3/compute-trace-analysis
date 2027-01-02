@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta import table_schemas
 from cta.analysis import network
 from cta.analysis import stats
 from cta.analysis import step_slicing
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 
 @plugins.register_aspect(
@@ -63,14 +68,20 @@ class NetworkAspect(plugins.Aspect):
         for group in groups:
             metrics: dict[str, list[float]] = {}
             group_rows: list[pl.DataFrame] = []
-            for table_paths in tables[group.group_id]:
+            without_calls: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 ops = _read_ops(table_paths, config)
                 if ops.is_empty():
+                    without_calls.append(index)
                     continue
                 per_key = _per_key(ops)
                 group_rows.append(per_key)
                 _add_trial_metrics(metrics, ops, per_key)
+                _log_calls(group.label, index, ops)
             trials.append(metrics)
+            aspect_trials.log_skipped(
+                _log, group, without_calls, "no network calls"
+            )
             per_trial.append(group_rows)
 
         summary = stats.compare_scalar_metrics(
@@ -113,20 +124,33 @@ def _read_ops(
     table_paths: dict[str, pathlib.Path], config: models.AnalysisConfig
 ) -> pl.DataFrame:
     """Reads one trial's network calls, restricted like the other aspects."""
-    for trace_format in step_slicing.TIMELINE_FORMATS:
-        key = f"{trace_format}.network_ops"
-        if key not in table_paths:
-            continue
-        steps_key = f"{trace_format}.steps"
-        steps = (
-            cache.read_table(table_paths[steps_key])
-            if steps_key in table_paths
-            else None
-        )
-        return step_slicing.slice_network_ops(
-            steps, cache.read_table(table_paths[key]), config
-        )
-    return pl.DataFrame(schema=table_schemas.NETWORK_OPS)
+    trace_format = step_slicing.first_format(table_paths, "network_ops")
+    if trace_format is None:
+        return pl.DataFrame(schema=table_schemas.NETWORK_OPS)
+    steps_key = f"{trace_format}.steps"
+    steps = (
+        cache.read_table(table_paths[steps_key])
+        if steps_key in table_paths
+        else None
+    )
+    ops = cache.read_table(table_paths[f"{trace_format}.network_ops"])
+    return step_slicing.slice_network_ops(steps, ops, config)
+
+
+def _log_calls(group_label: str, trial: int, ops: pl.DataFrame) -> None:
+    """Logs how many calls the bandwidth cannot be worked out for."""
+    if not _log.is_enabled(logging.DEBUG):
+        return
+    _log.debug(
+        "network.calls",
+        "network calls",
+        group=group_label,
+        trial=trial,
+        calls=ops.height,
+        only_posted=int(ops["posted"].sum()),
+        without_size=int((ops["bytes"] <= 0).sum()),
+        without_group_size=int((ops["group_size"] <= 0).sum()),
+    )
 
 
 def _per_key(ops: pl.DataFrame) -> pl.DataFrame:

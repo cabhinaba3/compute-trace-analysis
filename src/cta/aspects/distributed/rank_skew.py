@@ -7,10 +7,14 @@ import pathlib
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.aspects.distributed import graph_tables
+
+_log = log.get_logger(__name__)
 
 
 def _per_rank_load(nodes: pl.DataFrame) -> pl.DataFrame:
@@ -91,9 +95,12 @@ class RankSkewAspect(plugins.Aspect):
                 "comm_jains_fairness": [],
             }
             last_per_rank = pl.DataFrame()
-            for table_paths in tables[group.group_id]:
+            without_nodes: list[int] = []
+            without_times: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 nodes, _, _ = graph_tables.read_graph_tables(table_paths)
                 if nodes.is_empty():
+                    without_nodes.append(index)
                     continue
                 per_rank = _per_rank_load(nodes)
                 last_per_rank = per_rank
@@ -123,12 +130,17 @@ class RankSkewAspect(plugins.Aspect):
                 )
                 metric_values["comm_jains_fairness"].append(jains_index)
                 if nodes["duration_ns"].null_count() == nodes.height:
+                    without_times.append(index)
                     continue
                 metric_values["max_rank_compute_us"].append(max_compute_us)
                 metric_values["mean_rank_compute_us"].append(mean_compute_us)
                 metric_values["compute_skew_ratio"].append(skew_ratio)
 
             trials.append(metric_values)
+            aspect_trials.log_skipped(_log, group, without_nodes, "no nodes")
+            aspect_trials.log_skipped(
+                _log, group, without_times, "no node has a duration"
+            )
             per_rank_by_label[group.label] = last_per_rank
             mean_skew = (
                 float(np.mean(metric_values["compute_skew_ratio"]))

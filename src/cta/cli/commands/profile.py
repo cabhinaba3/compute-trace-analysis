@@ -10,6 +10,7 @@ from rich import table
 from rich import text
 import typer
 
+from cta.cli import options
 from cta.cli import output
 
 
@@ -180,7 +181,8 @@ def profile_command(
         )
     except base.ProfileCommandError as exc:
         output.print_error(exc)
-        raise typer.Exit(code=exc.exit_code) from exc
+        code = 128 - exc.exit_code if exc.exit_code < 0 else exc.exit_code
+        raise typer.Exit(code=code) from exc
     except KeyboardInterrupt as exc:
         raise typer.Exit(code=130) from exc
     except (
@@ -199,4 +201,6 @@ def profile_command(
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta profile`` to the application."""
-    app.command("profile")(profile_command)
+    app.command("profile", cls=options.ProgramCommand)(
+        options.logged(profile_command, runs_program=True)
+    )

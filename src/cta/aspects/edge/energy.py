@@ -7,10 +7,14 @@ import pathlib
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 
 def _count_bundle_queries(table_paths: dict[str, pathlib.Path]) -> int:
@@ -98,16 +102,20 @@ class EnergyAspect(plugins.Aspect):
                 "peak_ram_mb": [],
                 "max_gpu_temp_c": [],
             }
-            for table_paths in tables[group.group_id]:
+            without_samples: list[int] = []
+            queries: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 samples_path = (
                     table_paths.get("jtop.samples")
                     or table_paths.get("cta.samples")
                     or table_paths.get("samples")
                 )
                 if samples_path is None:
+                    without_samples.append(index)
                     continue
                 samples = cache.read_table(samples_path)
                 if samples.is_empty():
+                    without_samples.append(index)
                     continue
                 # One telemetry file per device: energies and peak powers
                 # add, the run lasts as long as the longest device. Devices
@@ -157,6 +165,7 @@ class EnergyAspect(plugins.Aspect):
                 )
 
                 n_queries = _count_bundle_queries(table_paths)
+                queries.append(n_queries)
                 if n_queries > 0 and total_energy_j > 0:
                     metric_values["energy_per_query_mj"].append(
                         (total_energy_j * 1e3) / n_queries
@@ -166,6 +175,16 @@ class EnergyAspect(plugins.Aspect):
                     )
 
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_samples, "no power samples"
+            )
+            _log.debug(
+                "energy.queries",
+                "queries per trial, from the step tables; 0 gives no energy "
+                "per query",
+                group=group.label,
+                queries=queries,
+            )
             max_temp_c = (
                 float(np.max(metric_values["max_gpu_temp_c"]))
                 if metric_values["max_gpu_temp_c"]

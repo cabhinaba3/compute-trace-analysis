@@ -289,3 +289,21 @@ def test_bad_format_is_rejected_before_the_command_runs(
     assert result.exit_code == 2
     assert not marker.exists()
     assert not (tmp_path / "out").exists()
+
+
+def test_signal_exit_code_is_shell_compatible(tmp_path: pathlib.Path) -> None:
+    result = cli_runner.invoke(
+        cli_app.app,
+        [
+            "profile",
+            "cprofile",
+            "-o",
+            str(tmp_path / "signal"),
+            "--",
+            sys.executable,
+            "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+        ],
+    )
+    assert result.exit_code == 143
+    assert not (tmp_path / "signal").exists()

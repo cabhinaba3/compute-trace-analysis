@@ -7,7 +7,11 @@ from typing import Annotated
 
 import typer
 
+from cta import log
+from cta.cli import options
 from cta.cli import output
+
+_log = log.get_logger(__name__)
 
 
 def compare_command(
@@ -44,13 +48,14 @@ def compare_command(
         ),
     ] = None,
     gate: Annotated[
-        str | None,
+        list[str] | None,
         typer.Option(
             "--gate",
             "-g",
             help=(
                 "Regression gates, e.g. 'p99_latency_ms:5%': fail if any "
-                "candidate gets more than 5% worse. The sign is ignored."
+                "candidate gets more than 5% worse. The sign is ignored. "
+                "Repeat it or separate gates with commas."
             ),
         ),
     ] = None,
@@ -188,9 +193,10 @@ def compare_command(
     from cta import gating
     from cta.ingest import manifest as ingest_manifest
 
+    output.check_output_format(output_format)
     output.check_export_formats(out_dir, export)
     try:
-        gates = gating.parse_gate_spec(gate)
+        gates = gating.parse_gate_spec(",".join(gate or ()))
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--gate") from exc
     cost_options = {
@@ -202,9 +208,9 @@ def compare_command(
     try:
         if manifest is not None:
             if traces:
-                output.err_console.print(
-                    "[yellow]warning: positional traces are ignored when "
-                    "--manifest is given.[/yellow]"
+                output.print_warning(
+                    "cli.traces_ignored",
+                    "Positional traces are ignored when --manifest is given.",
                 )
             groups, config = ingest_manifest.load_manifest(
                 manifest, cost_options=cost_options
@@ -224,9 +230,15 @@ def compare_command(
                 or None,
                 "cache_dir": cache_dir,
             }
-            for field_name, value in overrides.items():
-                if value is not None:
-                    setattr(config, field_name, value)
+            given = {k: v for k, v in overrides.items() if v is not None}
+            for field_name, value in given.items():
+                setattr(config, field_name, value)
+            if given:
+                _log.info(
+                    "config.overridden",
+                    "the command line replaces options of the manifest",
+                    options=list(given),
+                )
             config.gates.update(gates)
             config.allow_missing_gates = (
                 config.allow_missing_gates or allow_missing_gates
@@ -256,20 +268,22 @@ def compare_command(
                 labels=output.split_comma_separated(labels),
                 cost=cost.inputs_from_options(cost_options),
             )
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        output.emit_report(report, output_format, out_dir, export)
+    except output.COMMAND_ERRORS as exc:
         # For example an unknown gate metric, no common formats or
         # inapplicable aspects.
         output.print_error(exc)
         raise typer.Exit(code=2) from exc
 
-    output.emit_report(report, output_format, out_dir, export)
     used = report.config
     if used is not None and used.cost is not None and not used.gates:
-        output.print_warning("The cost options have no effect without a gate.")
+        output.print_warning(
+            "cost.no_gate", "The cost options have no effect without a gate."
+        )
     if report.violations:
         raise typer.Exit(code=2)
 
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta compare`` to the application."""
-    app.command("compare")(compare_command)
+    app.command("compare")(options.logged(compare_command))

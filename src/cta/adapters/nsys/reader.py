@@ -15,6 +15,7 @@ import pathlib
 import shutil
 import sqlite3
 import subprocess
+import time
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -88,6 +89,11 @@ def _resolve_sqlite(path: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
         sibling_path.exists()
         and sibling_path.stat().st_mtime_ns >= path.stat().st_mtime_ns
     ):
+        cache.debug_note(
+            "nsys.sqlite",
+            "reading the .sqlite next to the report",
+            name=sibling_path.name,
+        )
         return sibling_path
     nsys_executable = (
         shutil.which("nsys")
@@ -96,6 +102,7 @@ def _resolve_sqlite(path: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
     )
     export_path = out_dir / f"{path.stem}.sqlite"
     if nsys_executable:
+        start = time.perf_counter()
         subprocess.run(
             [
                 nsys_executable,
@@ -112,8 +119,21 @@ def _resolve_sqlite(path: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
             text=True,
             timeout=_CONVERTER_TIMEOUT_S,
         )
+        cache.note(
+            "nsys.export",
+            "converted the report to .sqlite",
+            name=path.name,
+            tool=pathlib.Path(nsys_executable).name,
+            dur_ms=round(1e3 * (time.perf_counter() - start), 3),
+        )
         return export_path
     if sibling_path.exists():
+        cache.note(
+            "nsys.old_sqlite",
+            "nsys was not found, so the .sqlite next to the report is read, "
+            "although it is older",
+            name=sibling_path.name,
+        )
         return sibling_path
     raise RuntimeError(
         f"Cannot export '{path.name}': 'nsys' CLI not found on PATH and no "
@@ -219,7 +239,8 @@ def _label_events(
     number = text_number[code]
     # Without explicit step markers, repeated ExecutionContext/enqueue ranges
     # (TensorRT) delimit the steps.
-    if not is_step.any():
+    has_markers = bool(is_step.any())
+    if not has_markers:
         text_is_step = np.array(
             [
                 (
@@ -238,6 +259,12 @@ def _label_events(
         thread[is_step],
     )
     step_count = len(step_start)
+    if step_count and not has_markers:
+        cache.note(
+            "nsys.steps_guessed",
+            "no step markers, so %d TensorRT range(s) are the steps",
+            step_count,
+        )
     # A step without a number in its text takes its place among the steps.
     step_ids = np.where(
         number[is_step] >= 0, number[is_step], np.arange(step_count)
@@ -318,9 +345,11 @@ def _text_gpu_metrics(
         A frame with table_schemas.GPU_METRICS and ``rank`` 0.
     """
     samples: list[dict[str, object]] = []
+    dropped = 0
 
     def add_metric_dict(raw: object, timestamp_ns: int) -> None:
         """Adds one sample per entry of a dict-string, if it parses."""
+        nonlocal dropped
         try:
             parsed = ast.literal_eval(str(raw))
         except (
@@ -330,14 +359,17 @@ def _text_gpu_metrics(
             MemoryError,
             RecursionError,
         ):
+            dropped += 1
             return
         if isinstance(parsed, dict):
             for metric_name, raw_value in parsed.items():
                 try:
                     value = float(raw_value)
                 except (ValueError, TypeError, OverflowError):
+                    dropped += 1
                     continue
                 if not math.isfinite(value):
+                    dropped += 1
                     continue
                 samples.append(
                     {
@@ -372,6 +404,12 @@ def _text_gpu_metrics(
             ).fetchall()
             for row_index, (raw_value,) in enumerate(rows):
                 add_metric_dict(raw_value, row_index)
+    if dropped:
+        cache.note(
+            "nsys.metrics_dropped",
+            "%d GPU metric value(s) can't be read and are left out",
+            dropped,
+        )
     if samples:
         return pl.DataFrame(samples, schema=table_schemas.GPU_METRICS)
     return pl.DataFrame(schema=table_schemas.GPU_METRICS)
@@ -472,7 +510,14 @@ def _table_gpu_metrics(
         },
         schema=table_schemas.GPU_METRICS,
     )
-    return samples.filter(pl.col("rank") >= 0)
+    owned = samples.filter(pl.col("rank") >= 0)
+    if owned.height < samples.height:
+        cache.debug_note(
+            "nsys.metrics_of_unused_gpus",
+            "%d GPU metric sample(s) are of GPUs that no rank uses",
+            samples.height - owned.height,
+        )
+    return owned
 
 
 # Per-activity and per-call columns, by the thread column that owns them.
@@ -524,6 +569,12 @@ def _ranks(columns: dict[str, Any]) -> list[_Rank]:
     # Without the GPUs, equal device numbers are taken to be the same GPU.
     used = [known[pair][0] if is_known else pair[1] for pair in pairs]
     if len(devices) < 2 or len(used) != len(set(used)):
+        if len(devices) > 1:
+            cache.note(
+                "nsys.shared_gpu",
+                "%d processes use the same GPU, so they are read as one rank",
+                len(devices),
+            )
         return [_Rank(None, [], sorted(set(used)) if is_known else [])]
 
     def place(pid: int) -> tuple[int, int, int]:
@@ -593,7 +644,7 @@ def _of_rank(columns: dict[str, Any], rank: _Rank) -> dict[str, Any]:
 
 def _ingest_report(
     db_path: pathlib.Path,
-) -> tuple[dict[str, pl.DataFrame], int]:
+) -> tuple[dict[str, pl.DataFrame], int, int]:
     """Reads the tables of one SQLite export, with its ranks counted from 0.
 
     A RuntimeWarning is issued when a report with GPU activities has no NVTX
@@ -604,13 +655,27 @@ def _ingest_report(
 
     Returns:
         The ``kernels``, ``steps``, ``runtime``, ``osrt``, ``gpu_metrics``,
-        ``network_ops`` and ``runtime_calls`` frames, by table name, and the
-        number of ranks in the report (see ``_ranks``).
+        ``network_ops`` and ``runtime_calls`` frames, by table name, the
+        number of ranks in the report (see ``_ranks``) and the number of GPU
+        activities without a launch time.
     """
     columns = _parser.read_nsys(str(db_path))
     ranks = _ranks(columns)
     with contextlib.closing(_parser.open_read_only(str(db_path))) as conn:
         tables = _list_tables(conn)
+        cache.debug_note(
+            "nsys.tables",
+            "tables of the export",
+            name=db_path.name,
+            rank_count=len(ranks),
+            tables=sorted(t for t in tables if not t.startswith("ENUM_")),
+        )
+        if "StringIds" not in tables:
+            cache.note(
+                "nsys.no_names",
+                "the export has no StringIds table, so names are numbers",
+                name=db_path.name,
+            )
         runtime = _summary_frame(columns["runtime"], table_schemas.RUNTIME)
         osrt = _summary_frame(columns["osrt"], table_schemas.OSRT)
         gpu_metrics = (
@@ -637,7 +702,8 @@ def _ingest_report(
         "osrt": osrt,
         "gpu_metrics": gpu_metrics,
     }
-    return frames, len(parts)
+    unlaunched = int((columns["gpu_launch_ns"] < 0).sum())
+    return frames, len(parts), unlaunched
 
 
 def _ingest_process(
@@ -736,7 +802,7 @@ def _ingest_process(
     }
 
 
-@plugins.register_adapter("nsys", version="2.12")
+@plugins.register_adapter("nsys", version="2.13")
 class NsysAdapter:
     """Reads Nsight Systems reports and SQLite exports, one per rank.
 
@@ -746,7 +812,7 @@ class NsysAdapter:
     """
 
     format_name = "nsys"
-    version = "2.12"
+    version = "2.13"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file is an Nsight Systems report or export.
@@ -798,9 +864,23 @@ class NsysAdapter:
         reports = [
             _ingest_report(_resolve_sqlite(path, out_dir)) for path in paths
         ]
-        first_ranks = _first_ranks(
-            [common.infer_rank(path, positions[path]) for path in paths],
-            [size for _, size in reports],
+        places = [
+            common.rank_and_source(path, positions[path]) for path in paths
+        ]
+        sizes = [size for _, size, _ in reports]
+        first_ranks = _first_ranks([place for place, _ in places], sizes)
+        ranks = common.note_ranks(
+            [
+                (path, first_rank, source)
+                for path, first_rank, (_, source) in zip(
+                    paths, first_ranks, places, strict=True
+                )
+            ],
+            sizes,
+            [
+                set(frames["steps"]["step"].to_list())
+                for frames, _, _ in reports
+            ],
         )
         per_report = [
             {
@@ -809,7 +889,7 @@ class NsysAdapter:
                 else frame
                 for key, frame in frames.items()
             }
-            for (frames, _), first_rank in zip(
+            for (frames, _, _), first_rank in zip(
                 reports, first_ranks, strict=True
             )
         ]
@@ -851,4 +931,10 @@ class NsysAdapter:
                 "runtime_calls", table_schemas.RUNTIME_CALLS
             ).sort(["rank", "start_ns"]),
         }
+        common.note_gpu_work(
+            merged_tables["kernels"],
+            merged_tables["steps"],
+            ranks,
+            sum(unlaunched for _, _, unlaunched in reports),
+        )
         return common.write_tables(out_dir, merged_tables)

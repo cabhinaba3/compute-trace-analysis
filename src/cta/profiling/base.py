@@ -9,20 +9,26 @@ class with :func:`cta.register_profiler` (or passing an instance directly to
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
+import functools
 import os
 import pathlib
+import shutil
 from typing import Any, Protocol, runtime_checkable, TYPE_CHECKING
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
+from cta.ingest import cache
 
 if TYPE_CHECKING:
     from cta.profiling import recorder as recorder_mod
+
+_log = log.get_logger(__name__)
 
 TableOutput = pl.DataFrame | pathlib.Path
 
@@ -37,14 +43,117 @@ _LAUNCHER_ENV = (
 
 def launcher_rank() -> tuple[int, int]:
     """Returns this process's ``(rank, world_size)``; ``(0, 1)`` on its own."""
+    rank, size, _ = _find_launcher()
+    return rank, size
+
+
+def _find_launcher() -> tuple[int, int, str | None]:
+    """Returns the rank, the world size and the variable that has the rank."""
     for rank_key, size_key in _LAUNCHER_ENV:
         try:
             rank, size = int(os.environ[rank_key]), int(os.environ[size_key])
         except (KeyError, ValueError):
             continue
         if 0 <= rank < size:
-            return rank, size
-    return 0, 1
+            return rank, size, rank_key
+    return 0, 1, None
+
+
+def log_launcher_rank() -> None:
+    """Logs which launcher variable the rank of this process comes from."""
+    rank, size, variable = _find_launcher()
+    unused = [
+        f"{rank_key}, {size_key}"
+        for rank_key, size_key in _LAUNCHER_ENV
+        if rank_key in os.environ and variable is None
+    ]
+    if variable is not None:
+        _log.info(
+            "profile.rank", "rank %d of %d, from %s", rank, size, variable
+        )
+    elif unused:
+        _log.warning(
+            "profile.rank_unknown",
+            "the launcher's variables are not a rank and a world size, so "
+            "this is rank 0 of 1",
+            variables=unused,
+        )
+
+
+def rank_fields() -> dict[str, int]:
+    """Returns the log field that tells the processes of a launcher apart."""
+    rank, size = launcher_rank()
+    return {"rank": rank} if size > 1 else {}
+
+
+def logs_rank[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Adds :func:`rank_fields` to what a function logs."""
+
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        with log.fields(**rank_fields()):
+            return function(*args, **kwargs)
+
+    return run
+
+
+def find_tool(
+    profiler: str, tool: str, options: Mapping[str, Any], *variables: str
+) -> str:
+    """Finds the program that a profiler wraps.
+
+    Args:
+        profiler: Name of the profiler, for the error.
+        tool: Name of the program.
+        options: The profiler's options. ``executable`` comes first.
+        variables: Environment variables that can hold the path. They are
+            used if the program is not on PATH.
+
+    Returns:
+        The path of the program.
+
+    Raises:
+        RuntimeError: The program is not found.
+    """
+    places = [
+        ("the executable option", options.get("executable")),
+        ("PATH", shutil.which(tool)),
+        *((variable, os.environ.get(variable)) for variable in variables),
+    ]
+    for place, path in places:
+        if path:
+            _log.debug(
+                "profile.tool", "%s found through %s", tool, place, path=path
+            )
+            return str(path)
+    raise RuntimeError(
+        f"Cannot run '{profiler}' profiler: '{tool}' executable not found on "
+        f"PATH (set {variables[0]} or pass --opt executable=/path/to/{tool})."
+    )
+
+
+def warn_about_unknown_options(
+    profiler: plugins.Profiler, options: Mapping[str, Any]
+) -> None:
+    """Warns about options that a profiler does not have, such as a typo.
+
+    Args:
+        profiler: The profiler. One whose class does not list its
+            ``option_names`` is not checked. A subclass can read more options
+            than its parent, so it needs a list of its own.
+        options: The options it was given.
+    """
+    known = vars(type(profiler)).get("option_names")
+    unknown = [] if known is None else sorted(set(options) - set(known))
+    if unknown:
+        log.warn(
+            "profile.unknown_option",
+            "%s has no option %s, so it is ignored (%s)",
+            getattr(profiler, "name", type(profiler).__name__),
+            " or ".join(f"'{name}'" for name in unknown),
+            f"its options: {', '.join(known)}" if known else "it has none",
+            stacklevel=4,
+        )
 
 
 def tag_rank(tables: Mapping[str, TableOutput]) -> dict[str, TableOutput]:
@@ -78,6 +187,13 @@ def tag_rank(tables: Mapping[str, TableOutput]) -> dict[str, TableOutput]:
         for rank in frame["rank"].drop_nulls().unique()
     }
     first_rank = launcher * (max(ranks) + 1) if 0 in ranks else 0
+    if ranks:
+        _log.debug(
+            "profile.ranks_moved",
+            "the ranks of the capture are moved up by %d",
+            first_rank,
+            tables=sorted(frames),
+        )
     return {
         name: frame.with_columns(
             (pl.col("rank") + first_rank).cast(frame.schema["rank"])
@@ -313,7 +429,17 @@ def ingest_with_adapter(
         ),
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    return adapter.ingest(artifact, out_dir)
+    with (
+        log.fields(format=adapter_name),
+        _log.debug_span(
+            "profile.ingest",
+            "reading the capture",
+            files=len(resolved),
+            world_size=artifact.world_size,
+        ),
+        cache.notes_of(adapter),
+    ):
+        return adapter.ingest(artifact, out_dir)
 
 
 def noop_context() -> contextlib.AbstractContextManager[None]:

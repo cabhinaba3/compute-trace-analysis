@@ -32,7 +32,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Read the version and its changelog
+      - name: Read the version and its summary
         id: version
         run: |
           version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/cta/__init__.py)
@@ -43,17 +43,23 @@ jobs:
             exit 0
           fi
           echo "is-new=true" >> "$GITHUB_OUTPUT"
-          awk -v heading="## $version " \
-            '/^## / { on = index($0, heading) == 1; next } on' \
-            CHANGELOG.md > notes.md
+          # The summary is the text between the heading and the first entry.
+          awk -v heading="## $version " '
+            index($0, heading) == 1 { on = 1; next }
+            on && /^(- |## )/ { exit }
+            on' CHANGELOG.md > notes.md
           if ! grep -q '[^[:space:]]' notes.md; then
             if [ "$GITHUB_REF" = refs/heads/release ] ||
                [ "$GITHUB_BASE_REF" = release ]; then
-              echo "::error::CHANGELOG.md has no section for $version"
+              echo "::error::CHANGELOG.md has no summary for $version"
               exit 1
             fi
-            echo "::notice::CHANGELOG.md has no section for $version yet"
+            echo "::notice::CHANGELOG.md has no summary for $version yet"
+            exit 0
           fi
+          anchor=$(sed -n "s/^## \($version .*\)/\1/p" CHANGELOG.md | tr -d . | tr ' ' -)
+          changelog=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$version/CHANGELOG.md
+          echo "[All changes]($changelog#$anchor)" >> notes.md
 
       - uses: actions/upload-artifact@v7
         if: steps.version.outputs.is-new == 'true'

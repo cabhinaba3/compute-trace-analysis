@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import pathlib
 
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import intervals
 from cta.analysis import stats
 from cta.analysis import step_slicing
+from cta.aspects import trials as aspect_trials
 from cta.ingest import cache
+
+_log = log.get_logger(__name__)
 
 # Summary metric and the regex its lower-cased GPU-metric names match.
 _GPU_METRIC_PATTERNS = (
@@ -152,7 +157,10 @@ class OverlapAspect(plugins.Aspect):
                 "sm_issue_median_pct": [],
             }
             sums_ns = {"compute": 0.0, "comm": 0.0, "idle": 0.0, "window": 0.0}
-            for table_paths in tables[group.group_id]:
+            without_kernels: list[int] = []
+            unsliced: list[int] = []
+            n_samples: collections.Counter[str] = collections.Counter()
+            for index, table_paths in enumerate(tables[group.group_id]):
                 steps_raw, kernels_raw, _ = step_slicing.pick_timeline_tables(
                     table_paths
                 )
@@ -181,6 +189,8 @@ class OverlapAspect(plugins.Aspect):
                     sums_ns["comm"] += comm_only
                     sums_ns["idle"] += idle
                     sums_ns["window"] += window
+                else:
+                    without_kernels.append(index)
 
                 gpu_metrics_path = (
                     table_paths.get("nsys.gpu_metrics")
@@ -188,15 +198,19 @@ class OverlapAspect(plugins.Aspect):
                     or table_paths.get("gpu_metrics")
                 )
                 if gpu_metrics_path is not None:
+                    all_metrics = cache.read_table(gpu_metrics_path)
                     gpu_metrics = step_slicing.gpu_metrics_in_steps(
-                        cache.read_table(gpu_metrics_path), steps
+                        all_metrics, steps
                     )
+                    if gpu_metrics is all_metrics and steps_raw.height:
+                        unsliced.append(index)
                     if gpu_metrics.height:
                         lower_name = pl.col("metric_name").str.to_lowercase()
                         for metric, pattern in _GPU_METRIC_PATTERNS:
                             matching = gpu_metrics.filter(
                                 lower_name.str.contains(pattern)
                             )
+                            n_samples[metric] += matching.height
                             if matching.height:
                                 metric_values[metric].append(
                                     float(
@@ -205,6 +219,23 @@ class OverlapAspect(plugins.Aspect):
                                 )
 
             trials.append(metric_values)
+            aspect_trials.log_skipped(
+                _log, group, without_kernels, "no kernels"
+            )
+            if unsliced and any(n_samples.values()):
+                _log.info(
+                    "overlap.metrics_unsliced",
+                    "the GPU metrics cover the whole trace, not only the steps",
+                    group=group.label,
+                    trials=unsliced,
+                )
+            if n_samples:
+                _log.debug(
+                    "overlap.metric_samples",
+                    "samples behind each GPU metric",
+                    group=group.label,
+                    samples_by_metric=dict(n_samples),
+                )
             window_ns = sums_ns["window"] or 1.0
             scalars[group.label] = {
                 "share_Compute": sums_ns["compute"] / window_ns,

@@ -24,11 +24,12 @@ from cta.analysis import alignment
 from cta.analysis import intervals
 from cta.analysis import network
 from cta.analysis import step_slicing
+from cta.ingest import cache
 
 _XPROF_HEAD_RE = re.compile(r'\{\s*"displayTimeUnit"\s*:\s*"ns"')
 
 
-@plugins.register_adapter("kineto", version="2.13")
+@plugins.register_adapter("kineto", version="2.14")
 class KinetoAdapter:
     """Reads PyTorch Profiler (Kineto) Chrome traces, one file per rank.
 
@@ -38,7 +39,7 @@ class KinetoAdapter:
     """
 
     format_name = "kineto"
-    version = "2.13"
+    version = "2.14"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file looks like a Kineto Chrome trace.
@@ -85,9 +86,18 @@ class KinetoAdapter:
         runtime_totals: dict[str, list[int]] = {}
 
         positions = common.fallback_positions(artifact.paths)
+        placed: list[tuple[pathlib.Path, int, str]] = []
+        step_numbers: list[set[int]] = []
+        unmarked: list[str] = []
+        unlaunched = 0
         for path in sorted(artifact.paths):
             columns = _parser.read_kineto(str(path))
-            rank = _shard_rank(columns, path, positions[path])
+            rank, source = _shard_rank(columns, path, positions[path])
+            placed.append((path, rank, source))
+            step_numbers.append(set(columns["step_id"].tolist()))
+            if len(columns["gpu_name"]) and not len(columns["step_id"]):
+                unmarked.append(path.name)
+            unlaunched += int((columns["gpu_launch_ns"] < 0).sum())
             shard_kernels, shard_steps, shard_ops, shard_calls = _ingest_shard(
                 columns, rank, runtime_totals
             )
@@ -107,6 +117,19 @@ class KinetoAdapter:
             for name, (duration_ns, calls) in runtime_totals.items()
         ]
         runtime = pl.DataFrame(runtime_rows, schema=table_schemas.RUNTIME)
+        common.note_gpu_work(
+            kernels,
+            steps,
+            common.note_ranks(placed, steps=step_numbers),
+            unlaunched,
+        )
+        if unmarked:
+            others = len(unmarked) - 1
+            cache.warn(
+                f"{unmarked[0]}{f' and {others} other file(s)' * (others > 0)}"
+                ": no ProfilerStep markers; the whole trace is treated as one "
+                "step, so --warmup-steps/--max-steps have no effect."
+            )
 
         return common.write_tables(
             out_dir,
@@ -135,15 +158,17 @@ def _concat_sorted(
     return pl.concat(non_empty).sort("rank", "start_ns")
 
 
-def _shard_rank(columns: dict[str, Any], path: pathlib.Path, index: int) -> int:
-    """Returns the rank of a shard.
+def _shard_rank(
+    columns: dict[str, Any], path: pathlib.Path, index: int
+) -> tuple[int, str]:
+    """Returns the rank of a shard and its source, for ``common.note_ranks``.
 
     The rank is the trace's own ``distributedInfo.rank``, else a rank in the
     file name, else the shard's position from ``common.fallback_positions``.
     """
     if columns["rank"] is not None:
-        return int(columns["rank"])
-    return common.infer_rank(path, index)
+        return int(columns["rank"]), "trace"
+    return common.rank_and_source(path, index)
 
 
 def _steps_frame(

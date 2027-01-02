@@ -21,6 +21,7 @@ from cta import models
 from cta import plugins
 from cta.adapters.nsys import reader
 from cta.viz import context as viz_context
+from tests._fixtures import logs
 from tests._fixtures import nsys as nsys_fixture
 
 REAL_DATA_DIR = pathlib.Path(__file__).resolve().parents[2] / "data_real"
@@ -485,6 +486,63 @@ def test_processes_sharing_a_gpu_under_two_device_numbers_are_one_rank(
     ].unique().to_list() == [0]
 
 
+@pytest.mark.parametrize(
+    ("devices_by_pid", "is_noted"),
+    [
+        ({700: [0], 800: [0]}, True),
+        ({700: [0], 800: [1]}, False),
+        ({700: [0, 1]}, False),
+    ],
+)
+def test_processes_that_share_a_gpu_are_noted(
+    tmp_path: pathlib.Path, devices_by_pid: dict[int, list[int]], is_noted: bool
+) -> None:
+    report = tmp_path / "trace.sqlite"
+    _write_processes(report, devices_by_pid)
+    with logs.recorded() as records:
+        _ingest([report], tmp_path / "out")
+    assert bool(records.of("nsys.shared_gpu")) is is_noted
+
+
+def test_ranks_in_the_log_are_those_of_the_tables(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths = [tmp_path / "rank0.sqlite", tmp_path / "rank2.sqlite"]
+    for path in paths:
+        _write_processes(path, {700: [0], 800: [1]})
+    with logs.recorded() as records:
+        tables = _ingest(paths, tmp_path / "out")
+    assert sorted(set(tables["kernels"]["rank"])) == [0, 1, 4, 5]
+    assert records.data("ranks.assigned")["file_ranks"] == [
+        {"name": "rank0.sqlite", "ranks": [0, 1], "source": "name"},
+        {"name": "rank2.sqlite", "ranks": [4, 5], "source": "name"},
+    ]
+    assert records.data("ranks.missing")["ranks"] == [2, 3]
+    assert not records.of("ranks.without_gpu_work")
+
+
+def test_kernels_without_a_launch_call_are_counted_over_all_reports(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths = [tmp_path / "rank0.sqlite", tmp_path / "rank1.sqlite"]
+    for path in paths:
+        _write_processes(path, {700: [0]})
+    with logs.recorded() as records:
+        _ingest(paths, tmp_path / "out")
+    assert not records.of("steps.no_launch")
+    for path in paths:
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "DELETE FROM CUPTI_ACTIVITY_KIND_RUNTIME "
+                "WHERE correlationId = 1"
+            )
+            connection.commit()
+    with logs.recorded() as records:
+        _ingest(paths, tmp_path / "out")
+    (note,) = records.of("steps.no_launch")
+    assert note["msg"].startswith("2 kernels and copies")
+
+
 def test_gpu_metrics_go_to_the_rank_that_drives_the_gpu(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -507,8 +565,11 @@ def test_gpu_metrics_of_a_gpu_that_no_process_used_are_left_out(
 ) -> None:
     report = tmp_path / "trace.sqlite"
     _write_processes(report, {700: [1]}, gpus={(700, 0): 0, (700, 1): 3})
-    gpu_metrics = _ingest([report], tmp_path / "out")["gpu_metrics"]
+    with logs.recorded() as records:
+        gpu_metrics = _ingest([report], tmp_path / "out")["gpu_metrics"]
     assert gpu_metrics.select("rank", "value").rows() == [(0, 3.0)]
+    (note,) = records.of("nsys.metrics_of_unused_gpus")
+    assert note["msg"].startswith("2 GPU metric sample(s)")
 
 
 def test_gpu_metrics_of_unknown_gpus_stay_with_their_report(
@@ -726,6 +787,34 @@ def test_missing_step_markers_warn_again_from_the_cache(
     for _ in range(2):
         with pytest.warns(RuntimeWarning, match="t.sqlite: no NVTX step"):
             cta.analyze(db_path, cache_dir=tmp_path / "cache")
+
+
+def test_warnings_name_the_trial_when_files_share_a_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths = [
+        tmp_path / name
+        for name in ("a/t.sqlite", "b/t.sqlite", "c/t.sqlite", "own.sqlite")
+    ]
+    for path in paths:
+        path.parent.mkdir(exist_ok=True)
+        nsys_fixture.write_sqlite(path)
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.execute("DELETE FROM NVTX_EVENTS")
+            connection.commit()
+    with pytest.warns(RuntimeWarning, match="no NVTX step markers") as caught:
+        cta.compare(
+            paths[:2],
+            *paths[2:],
+            labels=["base", "cand", "other"],
+            cache_dir=tmp_path / "cache",
+        )
+    assert sorted(str(w.message).split(": no NVTX")[0] for w in caught) == [
+        "base #0: t.sqlite",
+        "base #1: t.sqlite",
+        "cand: t.sqlite",
+        "own.sqlite",
+    ]
 
 
 def test_plots_place_kernels_of_a_trace_without_step_markers(

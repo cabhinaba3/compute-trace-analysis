@@ -13,6 +13,7 @@ from typing import Annotated
 import typer
 
 import cta
+from cta.cli import options
 from cta.cli.commands import analyze
 from cta.cli.commands import cache
 from cta.cli.commands import catalog
@@ -49,6 +50,7 @@ def _print_version_and_exit(value: bool) -> None:
 
 @app.callback()
 def _root(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option(
@@ -58,8 +60,12 @@ def _root(
             help="Show version and exit.",
         ),
     ] = False,
+    verbose: options.Verbose = 0,
+    log_level: options.LogLevel = None,
+    log_file: options.LogFile = None,
 ) -> None:
-    """Declares the root-level options of ``cta`` (only ``--version``)."""
+    """Declares the options that ``cta`` takes before a command."""
+    options.collect(ctx, verbose, log_level, log_file)
 
 
 for command in COMMANDS:

@@ -12,9 +12,12 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import table_schemas
 from cta.adapters.jtop import reader as jtop_reader
 from cta.analysis import alignment
+
+_log = log.get_logger(__name__)
 
 
 def _integrate_device_energy(rows: list[dict[str, Any]]) -> pl.DataFrame:
@@ -24,6 +27,7 @@ def _integrate_device_energy(rows: list[dict[str, Any]]) -> pl.DataFrame:
         by_device.setdefault(int(row["device"]), []).append(row)
 
     frames: list[pl.DataFrame] = []
+    integrated: list[int] = []
     for device, device_rows in sorted(by_device.items()):
         device_rows.sort(key=lambda item: float(item["elapsed_s"]))
         elapsed = np.asarray(
@@ -39,6 +43,7 @@ def _integrate_device_energy(rows: list[dict[str, Any]]) -> pl.DataFrame:
                 dtype=np.float64,
             )
         else:
+            integrated.append(device)
             energy_j = np.zeros(len(device_rows), dtype=np.float64)
             if len(device_rows) > 1:
                 dt_s = np.maximum(0.0, np.diff(elapsed))
@@ -70,6 +75,12 @@ def _integrate_device_energy(rows: list[dict[str, Any]]) -> pl.DataFrame:
                 },
                 schema=jtop_reader.JTOP_SAMPLES_SCHEMA,
             )
+        )
+    if integrated:
+        _log.debug(
+            "recorder.energy_integrated",
+            "the energy is the sum of the power samples over time",
+            devices=integrated,
         )
     return pl.concat(frames)
 

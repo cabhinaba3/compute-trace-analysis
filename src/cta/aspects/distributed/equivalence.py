@@ -11,11 +11,26 @@ import pathlib
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
 from cta.ingest import cache
 from cta.ingest import discovery
+
+_log = log.get_logger(__name__)
+
+# Chakra collective types that the expected send volume has a factor for.
+_MODELLED_COLLECTIVES = (
+    "ALL_REDUCE",
+    "ALL_GATHER",
+    "REDUCE_SCATTER",
+    "REDUCE_SCATTER_BLOCK",
+    "ALL_TO_ALL",
+    "BROADCAST",
+    "REDUCE",
+)
+_ALGORITHMS = ("ring", "tree", "direct")
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
@@ -63,14 +78,7 @@ def _collective_send_factor(
         if algorithm == "direct":
             return float(n_ranks - 1)
         return 2.0 * (n_ranks - 1) / n_ranks
-    if comm_type in (
-        "ALL_GATHER",
-        "REDUCE_SCATTER",
-        "REDUCE_SCATTER_BLOCK",
-        "ALL_TO_ALL",
-        "BROADCAST",
-        "REDUCE",
-    ):
+    if comm_type in _MODELLED_COLLECTIVES:
         return (n_ranks - 1) / n_ranks
     return 0.0
 
@@ -100,12 +108,34 @@ def _expected_goal_send_bytes(
 
     algorithm = collective_algorithm.lower()
     by_type = collectives.group_by("comm_type").agg(pl.col("size_bytes").sum())
+    _log_unmodelled(dict(by_type.iter_rows()), algorithm)
     collective_bytes = sum(
         float(bytes_sum)
         * _collective_send_factor(str(comm_type), n_ranks, algorithm)
         for comm_type, bytes_sum in by_type.iter_rows()
     )
     return p2p_bytes + collective_bytes
+
+
+def _log_unmodelled(bytes_by_type: dict[str, int], algorithm: str) -> None:
+    """Logs what the expected send volume cannot account for."""
+    if algorithm not in _ALGORITHMS:
+        _log.warning(
+            "equivalence.unknown_algorithm",
+            "unknown collective algorithm, so the volume is that of a ring",
+            algorithm=algorithm,
+        )
+    unmodelled = {
+        str(comm_type): n_bytes
+        for comm_type, n_bytes in bytes_by_type.items()
+        if n_bytes and comm_type not in _MODELLED_COLLECTIVES
+    }
+    if unmodelled:
+        _log.warning(
+            "equivalence.unmodelled",
+            "the expected volume leaves out the bytes of these collectives",
+            bytes=unmodelled,
+        )
 
 
 def verify_chakra_goal_equivalence(
@@ -297,7 +327,7 @@ class ScheduleEquivalenceAspect(plugins.Aspect):
         for group in groups:
             compute_mismatch_pct: list[float] = []
             comm_mismatch_pct: list[float] = []
-            for table_paths in tables[group.group_id]:
+            for index, table_paths in enumerate(tables[group.group_id]):
                 chakra_nodes = cache.read_table(table_paths["chakra.nodes"])
                 goal_nodes = cache.read_table(table_paths["goal.nodes"])
                 world_size = max(
@@ -310,9 +340,10 @@ class ScheduleEquivalenceAspect(plugins.Aspect):
                 goal_compute_ns = _op_class_sum(
                     goal_nodes, "compute", "duration_ns"
                 )
-                expected_bytes = _expected_goal_send_bytes(
-                    chakra_nodes, world_size, config.collective_algorithm
-                )
+                with log.fields(group=group.label, trial=index):
+                    expected_bytes = _expected_goal_send_bytes(
+                        chakra_nodes, world_size, config.collective_algorithm
+                    )
                 observed_bytes = _op_class_sum(
                     goal_nodes, "comm_send", "size_bytes"
                 )

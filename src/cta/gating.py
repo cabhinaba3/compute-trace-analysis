@@ -20,7 +20,10 @@ from typing import NamedTuple
 
 import polars as pl
 
+from cta import log
 from cta import models
+
+_log = log.get_logger(__name__)
 
 
 def parse_gate_spec(spec: str | None) -> dict[str, float]:
@@ -34,8 +37,8 @@ def parse_gate_spec(spec: str | None) -> dict[str, float]:
         Metric name -> threshold in percent; empty for an empty spec.
 
     Raises:
-        ValueError: An item has no ``:`` or its threshold is not a finite
-            number.
+        ValueError: An item has no ``:``, its threshold is not a finite
+            number, or a metric has two different thresholds.
     """
     if not spec:
         return {}
@@ -50,20 +53,34 @@ def parse_gate_spec(spec: str | None) -> dict[str, float]:
                 "e.g. 'p99_latency_ms:+5%'"
             )
         metric, threshold_text = gate.split(":", 1)
-        try:
-            threshold = float(threshold_text.strip().rstrip("%"))
-        except ValueError:
+        threshold = parse_gate_threshold(metric, threshold_text)
+        metric = metric.strip()
+        if abs(gates.setdefault(metric, threshold)) != abs(threshold):
             raise ValueError(
-                f"Invalid gate '{gate}': '{threshold_text.strip()}' "
-                "is not a number"
-            ) from None
-        # Neither a NaN nor an infinite gate could ever fail.
-        if not math.isfinite(threshold):
-            raise ValueError(
-                f"Invalid gate '{gate}': the threshold must be finite"
+                f"Gate '{metric}' has two thresholds: {gates[metric]:g}% and "
+                f"{threshold:g}%"
             )
-        gates[metric.strip()] = threshold
     return gates
+
+
+def parse_gate_threshold(metric: str, text: str) -> float:
+    """Parses a CLI or manifest gate threshold, with an optional percent sign.
+
+    Raises:
+        ValueError: The threshold is not a finite number.
+    """
+    try:
+        threshold = float(text.strip().rstrip("%"))
+    except ValueError:
+        raise ValueError(
+            f"Invalid gate '{metric}:{text}': '{text.strip()}' is not a number"
+        ) from None
+    # Neither a NaN nor an infinite gate could ever fail.
+    if not math.isfinite(threshold):
+        raise ValueError(
+            f"Invalid gate '{metric}:{text}': the threshold must be finite"
+        )
+    return threshold
 
 
 def missing_gate_metrics(
@@ -151,12 +168,12 @@ def _higher_is_better(metric: str) -> bool:
     return any(term in lowered for term in _HIGHER_IS_BETTER_TERMS)
 
 
-def _row_lower_is_better(row: dict[str, object]) -> bool:
-    """Returns a row's direction: declared if it has one, else guessed."""
+def _row_lower_is_better(row: dict[str, object]) -> tuple[bool, bool]:
+    """Returns a row's direction, and whether it is guessed from the name."""
     declared = row.get("lower_is_better")
     if isinstance(declared, bool):
-        return declared
-    return not _higher_is_better(str(row["metric"]))
+        return declared, False
+    return not _higher_is_better(str(row["metric"])), True
 
 
 def _delta_columns(
@@ -207,13 +224,20 @@ _NO_CHANGE_COLUMN = "the summary has no change column"
 _NEAR_ZERO = 1e-12
 
 
-def _null_reason(
-    row: dict[str, object],
-    column: str,
-    value: object,
-    group_labels: Sequence[str] | None,
-) -> str:
-    """Explains why a summary row has no change to gate in a column.
+def _means(
+    row: dict[str, object], column: str, group_labels: Sequence[str] | None
+) -> tuple[object, object]:
+    """Returns the baseline's and the candidate's mean behind a change."""
+    if column == "delta_pct":
+        return row.get("baseline"), row.get("candidate")
+    if group_labels:
+        candidate = column.removesuffix("_delta_pct")
+        return row.get(group_labels[0]), row.get(candidate)
+    return None, None
+
+
+def _null_reason(value: object, baseline: object, candidate: object) -> str:
+    """Explains why a change between two means cannot be gated.
 
     A group without values has a mean of 0 in the summary, so the means
     tell the cases apart: a non-zero baseline over a zero candidate means
@@ -222,13 +246,6 @@ def _null_reason(
     """
     if value is not None:
         return "its change is NaN"
-    if column == "delta_pct":
-        baseline, candidate = row.get("baseline"), row.get("candidate")
-    elif group_labels:
-        baseline = row.get(group_labels[0])
-        candidate = row.get(column.removesuffix("_delta_pct"))
-    else:
-        baseline = candidate = None
     if not isinstance(baseline, float) or not isinstance(candidate, float):
         return "its change is null"
     baseline_is_zero = abs(baseline) <= _NEAR_ZERO
@@ -251,6 +268,8 @@ class _GateCell(NamedTuple):
     ``regression_pct`` is the change in percent, with its sign flipped for
     higher-is-better metrics so that a positive value is always worse. When
     there is no change to check, it is None and ``reason`` says why.
+    ``means`` are those of the baseline and the candidate. ``is_guessed`` says
+    that ``lower_is_better`` comes from the metric's name.
     """
 
     aspect: str
@@ -260,6 +279,8 @@ class _GateCell(NamedTuple):
     candidate: str | None = None
     regression_pct: float | None = None
     reason: str | None = None
+    means: tuple[object, object] = (None, None)
+    is_guessed: bool = False
 
     @property
     def where(self) -> str:
@@ -288,11 +309,13 @@ def _gate_cells(
             metric = str(row["metric"])
             if metric not in gates:
                 continue
+            lower_is_better, is_guessed = _row_lower_is_better(row)
             cell = _GateCell(
                 aspect_name,
                 metric,
-                _row_lower_is_better(row),
+                lower_is_better,
                 row.get("p_welch"),
+                is_guessed=is_guessed,
             )
             if not delta_columns:
                 yield cell._replace(reason=_NO_CHANGE_COLUMN)
@@ -300,12 +323,15 @@ def _gate_cells(
             sign = 1.0 if cell.lower_is_better else -1.0
             for candidate, column in delta_columns:
                 value = row[column]
+                means = _means(row, column, group_labels)
                 if value is None or math.isnan(float(value)):
-                    reason = _null_reason(row, column, value, group_labels)
+                    reason = _null_reason(value, *means)
                     yield cell._replace(candidate=candidate, reason=reason)
                 else:
                     yield cell._replace(
-                        candidate=candidate, regression_pct=sign * float(value)
+                        candidate=candidate,
+                        regression_pct=sign * float(value),
+                        means=means,
                     )
 
 
@@ -385,6 +411,26 @@ def unevaluated_gate_details(
     ]
 
 
+def _log_gate(cell: _GateCell, allowed_pct: float, is_failed: bool) -> None:
+    """Logs the numbers behind one checked gate."""
+    _log.info(
+        "gate.checked",
+        "gate %s",
+        "failed" if is_failed else "passed",
+        metric=cell.metric,
+        aspect=cell.aspect,
+        candidate=cell.candidate,
+        baseline_mean=cell.means[0],
+        candidate_mean=cell.means[1],
+        regression_pct=cell.regression_pct,
+        allowed_pct=allowed_pct,
+        lower_is_better=cell.lower_is_better,
+        direction="guessed from the name" if cell.is_guessed else "declared",
+        p_value=cell.p_value,
+        failed=is_failed,
+    )
+
+
 def evaluate_gates(
     aspects: dict[str, models.AspectResult],
     gates: dict[str, float],
@@ -428,7 +474,9 @@ def evaluate_gates(
             continue
         threshold_pct = gates[cell.metric]
         allowed_pct = abs(threshold_pct)
-        if cell.regression_pct <= allowed_pct:
+        is_failed = cell.regression_pct > allowed_pct
+        _log_gate(cell, allowed_pct, is_failed)
+        if not is_failed:
             continue
         violations.append(
             models.GateViolation(

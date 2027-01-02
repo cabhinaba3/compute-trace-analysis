@@ -20,6 +20,7 @@ import polars as pl
 from cta import models
 from cta import plugins
 from cta.adapters import common
+from cta.ingest import cache
 
 JTOP_SAMPLES_SCHEMA = pl.Schema(
     {
@@ -53,6 +54,17 @@ _GPU_POWER_KEYS = (
 )
 
 
+def _one_second_apart(num_samples: int) -> np.ndarray:
+    """Returns made-up times for samples whose own can't be used."""
+    cache.note(
+        "jtop.times_assumed",
+        "the times of %d sample(s) can't be read, so they are taken to be 1 s "
+        "apart, which the energy depends on",
+        num_samples,
+    )
+    return np.arange(num_samples, dtype=np.float64)
+
+
 def _parse_timestamps_to_seconds(raw_timestamps: list[Any]) -> np.ndarray:
     """Converts jtop ``time`` values to seconds elapsed since the first sample.
 
@@ -66,7 +78,7 @@ def _parse_timestamps_to_seconds(raw_timestamps: list[Any]) -> np.ndarray:
     if num_samples == 0:
         return np.empty(0, dtype=np.float64)
     if raw_timestamps[0] is None:
-        return np.arange(num_samples, dtype=np.float64)
+        return _one_second_apart(num_samples)
     is_iso = isinstance(raw_timestamps[0], str)
     if is_iso:
         parse_iso = datetime_module.datetime.fromisoformat
@@ -81,17 +93,17 @@ def _parse_timestamps_to_seconds(raw_timestamps: list[Any]) -> np.ndarray:
                 dtype=np.float64,
             )
         except ValueError:
-            return np.arange(num_samples, dtype=np.float64)
+            return _one_second_apart(num_samples)
     else:
         values = np.asarray(raw_timestamps, dtype=np.float64)
 
     valid = np.isfinite(values)
     if not valid[0]:
-        return np.arange(num_samples, dtype=np.float64)
+        return _one_second_apart(num_samples)
     if not valid.all():
         anchors = np.flatnonzero(valid)
         if len(anchors) < 2:
-            return np.arange(num_samples, dtype=np.float64)
+            return _one_second_apart(num_samples)
         values[~valid] = np.interp(
             np.flatnonzero(~valid), anchors, values[valid]
         )
@@ -112,6 +124,11 @@ def _parse_timestamps_to_seconds(raw_timestamps: list[Any]) -> np.ndarray:
         seconds_per_unit = 1e-3
     else:
         seconds_per_unit = 1.0
+    cache.debug_note(
+        "jtop.time_unit",
+        "the unit of the times follows from their size",
+        seconds_per_unit=seconds_per_unit,
+    )
     return (values - values[0]) * seconds_per_unit
 
 
@@ -217,7 +234,7 @@ def _samples_frame(records: list[dict[str, Any]], device: int) -> pl.DataFrame:
     )
 
 
-@plugins.register_adapter("jtop", version="1.4")
+@plugins.register_adapter("jtop", version="1.5")
 class JtopAdapter:
     """Reads jtop JSON telemetry exports into a ``samples`` table.
 
@@ -227,7 +244,7 @@ class JtopAdapter:
     """
 
     format_name = "jtop"
-    version = "1.4"
+    version = "1.5"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file looks like a jtop JSON export.
@@ -266,7 +283,28 @@ class JtopAdapter:
         for device, path in enumerate(sorted(artifact.paths)):
             records = orjson.loads(path.read_bytes())
             if not isinstance(records, list) or not records:
+                cache.note(
+                    "jtop.file_skipped",
+                    "the file is not a JSON list with samples, so nothing is "
+                    "read from it",
+                    name=path.name,
+                )
                 continue
+            rails = {
+                key
+                for key in _TOTAL_POWER_KEYS
+                if any(record.get(key) is not None for record in records)
+            }
+            if rails:
+                cache.debug_note(
+                    "jtop.power", "total power rails", rails=sorted(rails)
+                )
+            else:
+                cache.note(
+                    "jtop.no_power",
+                    "no total power in the samples, so power and energy are 0",
+                    name=path.name,
+                )
             frames.append(_samples_frame(records, device))
 
         samples = (

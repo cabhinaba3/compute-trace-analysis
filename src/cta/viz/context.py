@@ -17,9 +17,12 @@ from typing import Any
 
 import polars as pl
 
+from cta import log
 from cta import models
 from cta.analysis import step_slicing
 from cta.viz import registry
+
+_log = log.get_logger(__name__)
 
 SOURCES = (
     "kernels",
@@ -214,6 +217,13 @@ class DataContext:
             if frames
         }
         self._is_built = True
+        _log.debug(
+            "plot.sources",
+            "tables for the plots",
+            table_rows={
+                name: df.height for name, df in self._raw_tables.items()
+            },
+        )
 
     def available(self) -> list[str]:
         """Returns the raw sources this report has.
@@ -258,6 +268,7 @@ class DataContext:
                 f"(available: {available})"
             )
         table = self._raw_tables[name]
+        n_rows = table.height
         options = opts or {}
         if options.get("labels"):
             table = table.filter(pl.col("label").is_in(options["labels"]))
@@ -273,6 +284,14 @@ class DataContext:
                 table = table.filter(pl.col("idx") >= first_step)
             if end_step is not None:
                 table = table.filter(pl.col("idx") < end_step)
+        if table.height < n_rows:
+            _log.debug(
+                "plot.filtered",
+                "rows before and after the plot's options",
+                table=name,
+                rows_before=n_rows,
+                rows_after=table.height,
+            )
         if table.is_empty():
             raise registry.NotApplicableError(
                 f"source '{name}' is empty after filters"

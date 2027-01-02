@@ -8,6 +8,7 @@ from typing import Annotated
 from rich import pretty
 import typer
 
+from cta.cli import options
 from cta.cli import output
 
 
@@ -22,10 +23,14 @@ def inspect_command(
     """Shows the detected formats, the world size and the table schemas."""
     from cta import api
 
-    info = api.inspect_trace(source, cache_dir=cache_dir)
+    try:
+        info = api.inspect_trace(source, cache_dir=cache_dir)
+    except output.COMMAND_ERRORS as exc:
+        output.print_error(exc)
+        raise typer.Exit(code=2) from exc
     output.console.print(pretty.Pretty(info))
 
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta inspect`` to the application."""
-    app.command("inspect")(inspect_command)
+    app.command("inspect")(options.logged(inspect_command))

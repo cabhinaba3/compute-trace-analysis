@@ -20,6 +20,7 @@ from cta import models
 from cta import plugins
 from cta.adapters import common
 from cta.adapters.chakra import _parser
+from cta.ingest import cache
 
 NODES_SCHEMA = pl.Schema(
     {
@@ -209,7 +210,24 @@ def _write_tables(
     """
     # PyTorch's observer lists its process root node as its own parent; one
     # self-loop leaves the whole graph unordered.
+    edge_count = edges.height
     edges = edges.filter(pl.col("src_id") != pl.col("dst_id"))
+    cache.debug_note(
+        "chakra.nodes",
+        "%d node(s) and %d edge(s)",
+        nodes.height,
+        edges.height,
+        self_loops_dropped=edge_count - edges.height,
+        classes=dict(nodes["op_class"].value_counts(sort=True).iter_rows()),
+    )
+    untimed = nodes["duration_ns"].null_count()
+    if untimed:
+        cache.note(
+            "chakra.no_durations",
+            "%d of %d node(s) have no duration",
+            untimed,
+            nodes.height,
+        )
     ranks_seen = (
         int(np.max(nodes["rank"].to_numpy())) + 1 if nodes.height else 1
     )
@@ -245,7 +263,7 @@ def _decode(codes: np.ndarray, dictionary: list[str]) -> pl.Series:
     return pl.Series(dictionary, dtype=pl.String).gather(codes)
 
 
-@plugins.register_adapter("chakra", version="1.5")
+@plugins.register_adapter("chakra", version="1.6")
 class ChakraAdapter:
     """Reads Chakra .et protobuf execution traces (one file per rank).
 
@@ -255,7 +273,7 @@ class ChakraAdapter:
     """
 
     format_name = "chakra"
-    version = "1.5"
+    version = "1.6"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file is a Chakra .et trace.
@@ -286,7 +304,12 @@ class ChakraAdapter:
         """
         paths = sorted(artifact.paths)
         positions = common.fallback_positions(paths)
-        ranks = [common.infer_rank(path, positions[path]) for path in paths]
+        placed = [
+            (path, *common.rank_and_source(path, positions[path]))
+            for path in paths
+        ]
+        common.note_ranks(placed)
+        ranks = [rank for _, rank, _ in placed]
         columns = _parser.read_chakra([str(path) for path in paths], ranks)
         op_codes = columns["op_class"]
         n_nodes = len(op_codes)
@@ -488,12 +511,16 @@ def _drop_backend_twins(
     op_classes: list[str],
     comm_types: list[str],
     sizes: list[int],
-) -> None:
+) -> int:
     """Counts a transfer once when both of its records are in one trace.
 
     Each dispatcher record cancels one backend record of the same type, which
     becomes ``"other"``. A backend record without a twin is kept.
+
+    Returns:
+        The number of records that were cancelled.
     """
+    cancelled = 0
     unpaired: dict[str, int] = {}
     for name, op_class, comm_type in zip(
         names, op_classes, comm_types, strict=True
@@ -505,6 +532,8 @@ def _drop_backend_twins(
         if unpaired.get(comm_type) and name.startswith(_BACKEND_PREFIXES):
             unpaired[comm_type] -= 1
             op_classes[index], comm_types[index], sizes[index] = "other", "", 0
+            cancelled += 1
+    return cancelled
 
 
 _INT64_MAX = (1 << 63) - 1
@@ -545,7 +574,7 @@ def _safe_duration_ns(value: Any, default_us: float = 1.0) -> int:
     return int(ns)
 
 
-@plugins.register_adapter("chakra_host", version="1.6")
+@plugins.register_adapter("chakra_host", version="1.7")
 class ChakraHostAdapter:
     """Reads host execution trace JSON files.
 
@@ -562,7 +591,7 @@ class ChakraHostAdapter:
     """
 
     format_name = "chakra_host"
-    version = "1.6"
+    version = "1.7"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Checks whether a file is a host execution trace JSON file.
@@ -623,8 +652,11 @@ class ChakraHostAdapter:
         e_kind: list[str] = []
 
         positions = common.fallback_positions(artifact.paths)
+        placed: list[tuple[pathlib.Path, int, str]] = []
+        assumed = twins = sizes_from_tensors = 0
         for path in sorted(artifact.paths):
-            rank = common.infer_rank(path, positions[path])
+            rank, source = common.rank_and_source(path, positions[path])
+            placed.append((path, rank, source))
             payload = orjson.loads(path.read_bytes())
             first = len(n_id)
             observer = _observer_ops(payload)
@@ -638,12 +670,14 @@ class ChakraHostAdapter:
                 if observer is None:
                     raw_dur = node.get("dur_us", node.get("duration_micros"))
                     duration_ns = _safe_duration_ns(raw_dur, default_us=1.0)
+                    assumed += raw_dur is None
                 else:
                     duration_ns = observer[1][node_id]
                 raw_bytes = node.get("comm_bytes", node.get("tensor_bytes"))
                 if raw_bytes is None and op_class.startswith("comm_"):
                     # PyTorch records sizes only in the tensor arguments.
                     raw_bytes = _buffer_bytes(node)
+                    sizes_from_tensors += 1
                 size_bytes = max(0, _safe_int(raw_bytes, 0))
                 default_src = rank if op_class == "comm_send" else -1
                 default_dst = rank if op_class == "comm_recv" else -1
@@ -703,11 +737,27 @@ class ChakraHostAdapter:
             # Pairing is per trace file, i.e. per rank.
             op_classes, comm_types = n_op_class[first:], n_comm_type[first:]
             sizes = n_size[first:]
-            _drop_backend_twins(n_name[first:], op_classes, comm_types, sizes)
+            twins += _drop_backend_twins(
+                n_name[first:], op_classes, comm_types, sizes
+            )
             n_op_class[first:], n_comm_type[first:] = op_classes, comm_types
             n_size[first:] = sizes
 
         count = len(n_id)
+        common.note_ranks(placed)
+        if assumed:
+            cache.note(
+                "chakra.durations_assumed",
+                "%d of %d node(s) have no duration and count as 1 us",
+                assumed,
+                count,
+            )
+        cache.debug_note(
+            "chakra.transfers",
+            "how transfers were counted",
+            second_records_ignored=twins,
+            sizes_from_tensors=sizes_from_tensors,
+        )
         if count:
             nodes = pl.DataFrame(
                 {

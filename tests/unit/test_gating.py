@@ -17,6 +17,7 @@ import pytest
 from cta import gating
 from cta import models
 from cta.analysis import stats
+from tests._fixtures import logs
 
 _ASPECTS_DIR = (
     pathlib.Path(__file__).resolve().parents[2] / "src" / "cta" / "aspects"
@@ -303,7 +304,7 @@ def test_non_finite_threshold_is_rejected(threshold: str) -> None:
     ],
 )
 def test_colliding_group_labels_are_rejected(labels: list[str]) -> None:
-    with pytest.raises(ValueError, match="ambiguous summary columns"):
+    with pytest.raises(ValueError, match="ambiguous columns"):
         stats.compare_scalar_metrics(
             [("m", "x", True)], labels, [{"m": [1.0]} for _ in labels]
         )
@@ -479,3 +480,66 @@ def test_many_null_changes_before_a_number() -> None:
     )
     assert summary["delta_pct"].null_count() == 150
     assert summary["delta_pct"][-1] == pytest.approx(-50.0)
+
+
+@pytest.mark.parametrize("n_groups", [2, 3])
+def test_log_has_the_numbers_behind_each_gate(n_groups: int) -> None:
+    labels = ["base", "c1", "c2"][:n_groups]
+    values = [[10.0, 10.0], [10.4, 10.4], [5.0, 5.0]][:n_groups]
+    summary = stats.compare_scalar_metrics(
+        [("step_ms", "ms", True), ("rate", "1/s", False)],
+        labels,
+        [{"step_ms": v, "rate": v} for v in values],
+    )
+    aspects = {"lat": models.AspectResult("lat", "L", summary)}
+    gates = {"step_ms": -3.0, "rate": 60.0}
+    with logs.recorded() as records:
+        violations = gating.evaluate_gates(aspects, gates, labels)
+    checked = [record["data"] for record in records.of("gate.checked")]
+    assert len(checked) == 2 * (n_groups - 1)
+    for data in checked:
+        assert data["baseline_mean"] == 10.0
+        mean = values[labels.index(data["candidate"])][0]
+        assert data["candidate_mean"] == mean
+        sign = 1 if data["lower_is_better"] else -1
+        assert data["regression_pct"] == pytest.approx(sign * (mean - 10) * 10)
+        assert data["lower_is_better"] == (data["metric"] == "step_ms")
+        assert data["allowed_pct"] == abs(gates[data["metric"]])
+        assert data["direction"] == "declared"
+        assert (data["p_value"] is None) == (n_groups == 3)
+    failed = [data for data in checked if data["failed"]]
+    assert [(d["metric"], d["candidate"]) for d in failed] == [
+        ("step_ms", "c1")
+    ]
+    (violation,) = violations
+    assert failed[0]["regression_pct"] == violation.observed_pct
+    for record in records.of("gate.checked"):
+        result = "failed" if record["data"]["failed"] else "passed"
+        assert record["msg"] == f"gate {result}"
+
+
+def test_log_says_that_a_direction_is_guessed() -> None:
+    summary = _pair("my_qps", -20.0)
+    with logs.recorded() as records:
+        gating.evaluate_gates(_aspects(summary), {"my_qps": 5.0})
+    data = records.data("gate.checked")
+    assert data["direction"] == "guessed from the name"
+    assert (data["lower_is_better"], data["failed"]) == (False, True)
+    assert (data["baseline_mean"], data["candidate"]) == (None, None)
+
+
+def test_gate_without_a_change_is_not_logged_as_checked() -> None:
+    with logs.recorded() as records:
+        gating.evaluate_gates(_aspects(_pair("m", None)), {"m": 5.0})
+        gating.unevaluated_gate_details(_aspects(_pair("m", 1.0)), {"m": 5.0})
+    assert not records.of("gate.checked")
+
+
+def test_same_limit_given_twice_is_one_gate() -> None:
+    assert gating.parse_gate_spec("m:5, m :+5%,n:1,,m:-5") == {"m": 5, "n": 1}
+
+
+@pytest.mark.parametrize("spec", ["m:5,m:10", "m:5%,n:1, m :-10%"])
+def test_two_limits_for_one_metric_are_rejected(spec: str) -> None:
+    with pytest.raises(ValueError, match=r"'m' has two thresholds: 5% and"):
+        gating.parse_gate_spec(spec)

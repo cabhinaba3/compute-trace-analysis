@@ -78,6 +78,7 @@ class ChakraProfiler:
     name = "chakra"
     version = "1.1"
     modes = ("inprocess", "subprocess")
+    option_names = ()
     description = "PyTorch host execution trace, timed by a CPU Kineto profile"
 
     def build_command(

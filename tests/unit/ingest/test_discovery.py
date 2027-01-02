@@ -17,6 +17,8 @@ from cta.adapters import common
 from cta.adapters.jax import reader as jax_reader
 from cta.adapters.kineto import reader as kineto_reader
 from cta.ingest import discovery
+from tests._fixtures import kineto as kineto_fixture
+from tests._fixtures import logs
 
 
 def test_peek_text_plain_text(tmp_path: pathlib.Path) -> None:
@@ -195,3 +197,166 @@ def test_directory_reads_utf8_metadata_under_an_ascii_locale(
     assert completed.returncode == 0, completed.stderr
     metadata = json.loads(completed.stdout)
     assert metadata["model"] == "Llama 3 \u2014 r\u00e9sum\u00e9"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "label"),
+    [
+        ("run/*/t.json", "run"),
+        ("run/**/t.json", "run"),
+        ("run/[a-z]*/t.json", "run"),
+        ("ru*/*/t.json", "ru*"),
+        ("run/rank?/t.json", "rank?"),
+        ("run/rank[01]/*.json", "rank[01]"),
+        ("run/rank0/*.json", "rank0"),
+        ("*/*/t.json", "glob"),
+    ],
+)
+def test_glob_is_labelled_with_its_closest_named_folder(
+    pattern: str,
+    label: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "run" / "rank0" / "t.json"
+    path.parent.mkdir(parents=True)
+    kineto_fixture.write_trace(path)
+    monkeypatch.chdir(tmp_path)
+    assert discovery.resolve_bundle(pattern).label == label
+    assert discovery.resolve_bundle(pattern, label="*").label == "*"
+
+
+def test_log_says_what_was_found(tmp_path: pathlib.Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for rank in range(2):
+        kineto_fixture.write_trace(run_dir / f"t.rank{rank}.json")
+    (run_dir / "bundle.yaml").write_text("{label: nightly, owner: someone}")
+    with logs.recorded() as records:
+        discovery.resolve_bundle(run_dir)
+    assert records.data("discover.bundle") == {
+        "source": "run",
+        "label": "nightly",
+        "files_by_format": {"kineto": 2},
+        "world_size_by_format": {"kineto": 2},
+    }
+    metadata = records.data("discover.metadata")
+    assert metadata["keys"] == ["label", "owner"]
+    assert {r["event"] for r in records if r["level"] == "info"} == {
+        "discover.bundle"
+    }
+
+
+@pytest.mark.parametrize(
+    ("reason", "used", "skipped"),
+    [
+        ("no adapter", "t.json", ["notes.txt", "t.parquet", "x/out.log"]),
+        ("the .sqlite export", "t.sqlite", ["t.nsys-rep"]),
+        ("the .ncu-rep", "g.ncu-rep", ["g.csv", "g_raw.csv"]),
+        ("raw/ is not read", "cta_profile.json", ["raw/t.json"]),
+    ],
+)
+def test_log_names_the_files_that_are_skipped(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    used: str,
+    skipped: list[str],
+) -> None:
+    formats = {".txt": None, ".log": None, ".parquet": None, ".csv": "ncu"}
+    monkeypatch.setattr(
+        discovery, "detect_format", lambda path: formats.get(path.suffix, "any")
+    )
+    for name in [used, *skipped]:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("")
+    with logs.recorded() as records:
+        bundle = discovery.resolve_bundle(tmp_path)
+    assert [p.name for p in bundle.artifacts["any"].paths] == [used]
+    (record,) = records.of("discover.skipped")
+    assert record["msg"] == f"skipped {len(skipped)} file(s)"
+    assert record["data"]["reason"].startswith(reason)
+    assert record["data"]["names"] == [pathlib.Path(s).name for s in skipped]
+
+
+def test_log_names_few_of_many_skipped_files(tmp_path: pathlib.Path) -> None:
+    kineto_fixture.write_trace(tmp_path / "t.json")
+    for index in range(50):
+        (tmp_path / f"{index}.txt").write_text("")
+    with logs.recorded() as records:
+        discovery.resolve_bundle(tmp_path)
+    (record,) = records.of("discover.skipped")
+    assert record["msg"] == "skipped 50 file(s)"
+    assert len(record["data"]["names"]) == 10
+
+
+def test_tables_of_a_profile_bundle_are_not_logged_as_skipped(
+    tmp_path: pathlib.Path,
+) -> None:
+    for rank in range(2):
+        tables = tmp_path / f"rank{rank}" / "tables"
+        tables.mkdir(parents=True)
+        frame = pl.DataFrame({"rank": [rank]})
+        frame.write_parquet(tables / "cpu_functions.parquet")
+        (tables.parent / "cta_profile.json").write_text(
+            '{"cta_profile_version": 1, "tables": '
+            '{"cpu_functions": {"path": "tables/cpu_functions.parquet"}}}'
+        )
+    with logs.recorded() as records:
+        bundle = discovery.resolve_bundle(tmp_path)
+    assert bundle.artifacts["cta"].world_size == 2
+    events = {r["event"] for r in records}
+    assert events == {"discover.source", "discover.bundle"}
+    (tmp_path / "rank0" / "notes.txt").write_text("")
+    with logs.recorded() as records:
+        discovery.resolve_bundle(tmp_path)
+    assert records.data("discover.skipped")["names"] == ["notes.txt"]
+
+
+@pytest.mark.parametrize(("age", "expected"), [(-60, ["t.sqlite"]), (60, None)])
+def test_log_names_an_export_older_than_its_report(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age: int,
+    expected: list[str] | None,
+) -> None:
+    monkeypatch.setattr(discovery, "detect_format", lambda path: "any")
+    for name, time in (("t.nsys-rep", 1000), ("t.sqlite", 1000 + age)):
+        (tmp_path / name).write_text("")
+        os.utime(tmp_path / name, (time, time))
+    with logs.recorded() as records:
+        discovery.resolve_bundle(tmp_path)
+    warned = [r["data"]["names"] for r in records.of("discover.older_export")]
+    assert warned == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize(
+    ("names", "is_guess"),
+    [
+        (["a.json", "b.json"], True),
+        (["a.rank0.json", "b.rank0.json"], True),
+        (["t.rank0.json", "t.rank1.json"], False),
+        (["a.json"], False),
+    ],
+)
+def test_log_says_when_the_world_size_is_a_guess(
+    tmp_path: pathlib.Path, names: list[str], is_guess: bool
+) -> None:
+    for name in names:
+        kineto_fixture.write_trace(tmp_path / name)
+    with logs.recorded() as records:
+        bundle = discovery.resolve_bundle(tmp_path)
+    assert bundle.artifacts["kineto"].world_size == len(names)
+    assert bool(records.of("discover.world_size_guessed")) == is_guess
+
+
+def test_log_warns_about_metadata_that_is_not_a_mapping(
+    tmp_path: pathlib.Path,
+) -> None:
+    kineto_fixture.write_trace(tmp_path / "t.json")
+    (tmp_path / "bundle.yaml").write_text("- label: nightly")
+    with logs.recorded() as records:
+        discovery.resolve_bundle(tmp_path)
+    ignored = records.data("discover.metadata_ignored")
+    assert ignored["name"] == "bundle.yaml"

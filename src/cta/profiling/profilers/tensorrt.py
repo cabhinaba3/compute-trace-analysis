@@ -3,37 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import os
 import pathlib
 import shutil
 import subprocess
-import warnings
 
 import orjson
 
+from cta import log
 from cta import plugins
 from cta.profiling import base
 
+_log = log.get_logger(__name__)
 _TRTEXEC_NAMES = frozenset({"trtexec", "trtexec.exe"})
 _EXPORT_PATHS_FILE = "_tensorrt_export_paths.json"
 _EXPORT_FLAGS = ("--exportTimes", "--exportProfile", "--exportLayerInfo")
 _HELP_TIMEOUT_S = 10
-
-
-def _find_trtexec(ctx: base.ProfilerContext) -> str:
-    """Returns the ``trtexec`` executable path or raises ``RuntimeError``."""
-    exe = (
-        ctx.options.get("executable")
-        or shutil.which("trtexec")
-        or os.environ.get("TRTEXEC_PATH")
-    )
-    if not exe:
-        raise RuntimeError(
-            "Cannot run 'tensorrt' profiler: 'trtexec' executable not found "
-            "on PATH (set TRTEXEC_PATH or pass --opt "
-            "executable=/path/to/trtexec)."
-        )
-    return str(exe)
 
 
 def _needs_separate_profile_run(exe: str, ctx: base.ProfilerContext) -> bool:
@@ -49,13 +33,26 @@ def _needs_separate_profile_run(exe: str, ctx: base.ProfilerContext) -> bool:
             env=dict(ctx.env) if ctx.env is not None else None,
             cwd=ctx.cwd,
         ).stdout
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log_help(f"unknown, as the help failed with {type(exc).__name__}")
         return True
     for line in help_text.splitlines():
         if line.split(maxsplit=1)[:1] == ["--separateProfileRun"]:
-            return "[deprecated]" not in line.casefold()
+            is_deprecated = "[deprecated]" in line.casefold()
+            _log_help("deprecated" if is_deprecated else "needed")
+            return not is_deprecated
     # Without a known flag this is not trtexec's help, so it proves nothing.
-    return "--exportProfile" not in help_text
+    is_help = "--exportProfile" in help_text
+    _log_help("gone" if is_help else "unknown, as this is not its help")
+    return not is_help
+
+
+def _log_help(finding: str) -> None:
+    _log.debug(
+        "trtexec.help",
+        "what trtexec's help says about --separateProfileRun: %s",
+        finding,
+    )
 
 
 def _file_stamp(path: pathlib.Path) -> list[int] | None:
@@ -111,6 +108,14 @@ class TensorRTProfiler:
     name = "tensorrt"
     version = "1.0"
     modes = ("subprocess",)
+    option_names = (
+        "times",
+        "profile",
+        "layer_info",
+        "profiling_verbosity",
+        "separate_profile_run",
+        "executable",
+    )
     description = (
         "NVIDIA TensorRT profiler via trtexec (timings, layers & fusion)"
     )
@@ -136,7 +141,9 @@ class TensorRTProfiler:
         """
         args = list(command)
         if not args or args[0].startswith("-"):
-            exe = _find_trtexec(ctx)
+            exe = base.find_tool(
+                "tensorrt", "trtexec", ctx.options, "TRTEXEC_PATH"
+            )
             cmd = [exe, *args]
         elif pathlib.Path(args[0]).name.lower() in _TRTEXEC_NAMES:
             cmd = args
@@ -182,6 +189,14 @@ class TensorRTProfiler:
         ):
             injected.append("--separateProfileRun")
 
+        # Names only: the values are arguments of the profiled program.
+        _log.info(
+            "trtexec.flags",
+            "flags that are added to trtexec",
+            added=[flag.partition("=")[0] for flag in injected],
+            already_there=[f for f in _EXPORT_FLAGS if _has_flag(existing, f)],
+        )
+
         # Record any user-specified export paths so convert() finds them even
         # when they live outside ctx.raw_dir, and can tell old files from new.
         user_exports: dict[str, tuple[str, list[int] | None]] = {}
@@ -211,11 +226,13 @@ class TensorRTProfiler:
             ext_path = pathlib.Path(raw_path).resolve()
             stamp = _file_stamp(ext_path)
             if stamp is not None and stamp == stamp_before:
-                warnings.warn(
-                    f"trtexec did not write {flag}={ext_path}. The file there "
-                    "is older than this run, so it was ignored.",
-                    RuntimeWarning,
+                log.warn(
+                    "trtexec.stale_export",
+                    "trtexec did not write the file given with %s "
+                    "(it is older than this run), so it was ignored.",
+                    flag,
                     stacklevel=2,
+                    flag=flag,
                 )
             elif stamp is not None and ext_path not in candidates:
                 candidates[ext_path] = ext_path
@@ -230,6 +247,7 @@ class TensorRTProfiler:
                 f"tensorrt (trtexec) produced no JSON exports in {ctx.raw_dir}"
             )
         merged: dict[str, base.TableOutput] = {}
+        count_by_adapter: dict[str, int] = {}
         for adapter_name in (
             "trtexec_timing",
             "trtexec_profile",
@@ -237,12 +255,19 @@ class TensorRTProfiler:
         ):
             adapter = plugins.ADAPTERS[adapter_name]
             matched = [path for path in json_files if adapter.detect(path)]
+            count_by_adapter[adapter_name] = len(matched)
             if matched:
                 sub_dir = ctx.tables_dir / adapter_name
                 tables = base.ingest_with_adapter(
                     adapter_name, matched, sub_dir
                 )
                 merged.update(tables)
+        _log.debug(
+            "trtexec.exports",
+            "the JSON files of trtexec",
+            files=len(json_files),
+            read_as=count_by_adapter,
+        )
         if not merged:
             raise ValueError(
                 "No recognized TensorRT trtexec JSON exports found in "
@@ -252,11 +277,11 @@ class TensorRTProfiler:
             "--exportTimes" in user_exports
         )
         if wants_times and "steps" not in merged:
-            warnings.warn(
+            log.warn(
+                "trtexec.no_times",
                 "trtexec exported no timings, so this bundle has no steps or "
                 "kernels. With a layer profile, TensorRT 10 and older write "
                 "--exportTimes only if --separateProfileRun is passed too.",
-                RuntimeWarning,
                 stacklevel=2,
             )
         return merged

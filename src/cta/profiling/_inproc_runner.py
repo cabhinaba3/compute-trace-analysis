@@ -11,14 +11,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 import pathlib
+import platform
 import re
 import runpy
 import sys
+import time
 from typing import Any
 
+from cta import log
 from cta import plugins
 from cta.profiling import base
 from cta.profiling import recorder as recorder_mod
+
+# Not __name__, which is "__main__" in the process of the program.
+_log = log.get_logger("cta.profiling._inproc_runner")
 
 # "-m"/"-c", possibly bundled with valueless flags and with an attached value.
 _TARGET_FLAG_RE = re.compile(r"-([bBdEiIOPqsSuvx]*)([mc])(.*)", re.DOTALL)
@@ -52,6 +58,10 @@ def split_python_target(
     first = command[0]
     if not is_python_executable(first):
         if first.endswith(".py"):
+            _log.info(
+                "profile.own_python",
+                "the command is a .py file, so the Python of cta runs it",
+            )
             return sys.executable, [], list(command)
         raise ValueError(
             f"Command {first!r} is not a Python interpreter or .py script. "
@@ -94,6 +104,7 @@ def build_inproc_command(
             "profiler_args": list(ctx.profiler_args),
             "keep_raw": ctx.keep_raw,
             "label": ctx.label,
+            "log": log.child_settings(),
         }
     )
     return [
@@ -134,6 +145,47 @@ def _run_python_target(target_args: list[str]) -> None:
     runpy.run_path(script, run_name="__main__")
 
 
+def _stop(
+    profiler: plugins.Profiler,
+    state: Any,
+    ctx: base.ProfilerContext,
+    log_settings: object,
+    exit_code: int,
+) -> None:
+    """Stops the profiler, and only then logs how the program ended.
+
+    A log line before the capture is written could lose it, for example if the
+    reader of stderr has gone.
+    """
+    program_error = sys.exception()
+    stop_error: BaseException | None = None
+    start = time.perf_counter()
+    try:
+        profiler.stop(state, ctx)  # type: ignore[attr-defined]
+    except BaseException as exc:
+        stop_error = exc
+        raise
+    finally:
+        seconds = time.perf_counter() - start
+        with (
+            log.joined_session(log_settings),
+            log.fields(**base.rank_fields()),
+        ):
+            # Only the type: the text can hold arguments of the program.
+            _log.info(
+                "inproc.end",
+                "the program ended",
+                exit_code=exit_code if program_error is None else None,
+                program_error=_type_name(program_error),
+                stop_error=_type_name(stop_error),
+                stop_ms=round(seconds * 1e3, 3),
+            )
+
+
+def _type_name(exc: BaseException | None) -> str | None:
+    return None if exc is None else type(exc).__name__
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point invoked by ``python -m cta.profiling._inproc_runner``."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -144,8 +196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     config = json.loads(args[0])
     target_args = args[2:]
-
-    profiler = plugins.PROFILERS[config["profiler"]]
+    log_settings = config.get("log")
     ctx = base.ProfilerContext(
         raw_dir=pathlib.Path(config["raw_dir"]),
         tables_dir=pathlib.Path(config["tables_dir"]),
@@ -155,7 +206,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         keep_raw=bool(config.get("keep_raw", False)),
         label=str(config.get("label", "")),
     )
-    state = profiler.start(ctx)  # type: ignore[attr-defined]
+    # The session is closed while the program runs, so that the program finds
+    # logging as it would without CTA.
+    with (
+        log.joined_session(log_settings),
+        log.fields(**base.rank_fields()),
+        _log.span(
+            "inproc.begin",
+            "starting %s in the process of the program",
+            config["profiler"],
+            python=platform.python_version(),
+        ),
+    ):
+        profiler = plugins.PROFILERS[config["profiler"]]
+        state = profiler.start(ctx)  # type: ignore[attr-defined]
     exit_code = 0
     try:
         _run_python_target(target_args)
@@ -166,7 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(f"{exc.code}\n")
             exit_code = 1
     finally:
-        profiler.stop(state, ctx)  # type: ignore[attr-defined]
+        _stop(profiler, state, ctx, log_settings, exit_code)
     return exit_code
 
 

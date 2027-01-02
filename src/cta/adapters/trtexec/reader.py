@@ -18,6 +18,7 @@ from cta import plugins
 from cta import table_schemas
 from cta.adapters import common
 from cta.analysis import alignment
+from cta.ingest import cache
 
 TRT_PROFILE_SCHEMA = pl.Schema(
     {
@@ -39,6 +40,15 @@ TRT_ENGINE_SCHEMA = pl.Schema(
         "is_fused": pl.Boolean(),
     }
 )
+
+
+def _note_not_a_list(path: pathlib.Path) -> None:
+    """Notes that a file has another form than trtexec writes."""
+    cache.note(
+        "trtexec.file_skipped",
+        "the file is not a JSON list, so nothing is read from it",
+        name=path.name,
+    )
 
 
 def _is_fused_layer_name(name: str) -> bool:
@@ -87,7 +97,7 @@ def _query_event_row(
     }
 
 
-@plugins.register_adapter("trtexec_timing", version="1.1")
+@plugins.register_adapter("trtexec_timing", version="1.2")
 class TrtTimingAdapter:
     """Reads ``trtexec --exportTimes`` JSON: one step per inference query.
 
@@ -100,7 +110,7 @@ class TrtTimingAdapter:
     """
 
     format_name = "trtexec_timing"
-    version = "1.1"
+    version = "1.2"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file looks like a trtexec timing export.
@@ -138,10 +148,12 @@ class TrtTimingAdapter:
         step_rows: list[dict[str, object]] = []
         kernel_rows: list[dict[str, object]] = []
         step_id = 0
+        incomplete = empty = without_copy_times = 0
 
         for path in sorted(artifact.paths):
             records = orjson.loads(path.read_bytes())
             if not isinstance(records, list):
+                _note_not_a_list(path)
                 continue
             for record in records:
                 if (
@@ -149,7 +161,12 @@ class TrtTimingAdapter:
                     or record.get("startComputeMs") is None
                     or record.get("endComputeMs") is None
                 ):
+                    incomplete += 1
                     continue
+                without_copy_times += (
+                    record.get("startH2dMs") is None
+                    or record.get("startD2hMs") is None
+                )
                 compute_start_ns = _ms_to_ns(record["startComputeMs"])
                 compute_end_ns = _ms_to_ns(record["endComputeMs"])
                 h2d_start_ns = _optional_ms_to_ns(
@@ -170,6 +187,7 @@ class TrtTimingAdapter:
                 )
                 query_end_ns = max(h2d_end_ns, compute_end_ns, d2h_end_ns)
                 if query_end_ns <= query_start_ns:
+                    empty += 1
                     continue
 
                 step_rows.append(
@@ -215,6 +233,21 @@ class TrtTimingAdapter:
                     )
                 step_id += 1
 
+        cache.debug_note(
+            "trtexec.queries",
+            "%d queries are the steps",
+            step_id,
+            without_copy_times=without_copy_times,
+        )
+        if incomplete or empty:
+            cache.note(
+                "trtexec.queries_skipped",
+                "%d queries without a compute time or a length are left out",
+                incomplete + empty,
+                without_times=incomplete,
+                without_length=empty,
+            )
+
         if step_rows:
             steps = table_schemas.conform(
                 pl.DataFrame(step_rows), table_schemas.STEPS
@@ -234,7 +267,7 @@ class TrtTimingAdapter:
         )
 
 
-@plugins.register_adapter("trtexec_profile", version="1.3")
+@plugins.register_adapter("trtexec_profile", version="1.4")
 class TrtLayerProfileAdapter:
     """Reads ``trtexec --exportProfile`` JSON: per-layer timing statistics.
 
@@ -244,7 +277,7 @@ class TrtLayerProfileAdapter:
     """
 
     format_name = "trtexec_profile"
-    version = "1.3"
+    version = "1.4"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file looks like a trtexec layer profile.
@@ -281,9 +314,11 @@ class TrtLayerProfileAdapter:
             The path of the ``trt_profile`` Parquet table, by table name.
         """
         layer_rows: list[dict[str, object]] = []
+        derived = untimed = 0
         for path in sorted(artifact.paths):
             records = orjson.loads(path.read_bytes())
             if not isinstance(records, list):
+                _note_not_a_list(path)
                 continue
             count = (
                 records[0].get("count")
@@ -307,6 +342,8 @@ class TrtLayerProfileAdapter:
                     avg_ms = float(average)
                 elif count is not None and total is not None and total != "":
                     avg_ms = float(total) / count
+                    derived += 1
+                untimed += avg_ms is None
                 median = record.get("medianMs")
                 median_ms = (
                     avg_ms if median is None or median == "" else float(median)
@@ -321,6 +358,20 @@ class TrtLayerProfileAdapter:
                         "is_fused": _is_fused_layer_name(name),
                     }
                 )
+
+        cache.debug_note(
+            "trtexec.layers",
+            "%d layer(s)",
+            len(layer_rows),
+            averages_from_totals=derived,
+        )
+        if untimed:
+            cache.note(
+                "trtexec.layers_without_time",
+                "%d of %d layer(s) have no average time",
+                untimed,
+                len(layer_rows),
+            )
 
         if layer_rows:
             layers = (
@@ -377,7 +428,7 @@ def _extract_trt_precision(layer: dict[str, Any]) -> str:
     return raw_precision or "UNKNOWN"
 
 
-@plugins.register_adapter("trtexec_engine", version="1.2")
+@plugins.register_adapter("trtexec_engine", version="1.3")
 class TrtEngineInfoAdapter:
     """Reads ``trtexec --exportLayerInfo`` JSON: the engine's layer list.
 
@@ -387,7 +438,7 @@ class TrtEngineInfoAdapter:
     """
 
     format_name = "trtexec_engine"
-    version = "1.2"
+    version = "1.3"
 
     def detect(self, path: pathlib.Path) -> bool:
         """Returns whether a file looks like a trtexec engine layer-info export.
@@ -424,6 +475,7 @@ class TrtEngineInfoAdapter:
             The path of the ``trt_engine`` Parquet table, by table name.
         """
         layer_rows: list[dict[str, object]] = []
+        only_names = 0
         for path in sorted(artifact.paths):
             engine_info = orjson.loads(path.read_bytes())
             layer_entries = (
@@ -433,6 +485,7 @@ class TrtEngineInfoAdapter:
             )
             for layer in layer_entries:
                 if isinstance(layer, str):
+                    only_names += 1
                     layer_rows.append(
                         {
                             "name": layer,
@@ -461,4 +514,20 @@ class TrtEngineInfoAdapter:
                     )
 
         layers = pl.DataFrame(layer_rows, schema=TRT_ENGINE_SCHEMA)
+        cache.debug_note(
+            "trtexec.engine",
+            "%d engine layer(s)",
+            layers.height,
+            precisions=dict(
+                layers["precision"].value_counts(sort=True).iter_rows()
+            ),
+        )
+        if only_names:
+            cache.note(
+                "trtexec.only_layer_names",
+                "%d of %d layer(s) have only a name; trtexec writes the type "
+                "and precision with --profilingVerbosity=detailed",
+                only_names,
+                layers.height,
+            )
         return common.write_tables(out_dir, {"trt_engine": layers})

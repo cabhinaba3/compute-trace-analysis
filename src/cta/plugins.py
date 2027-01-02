@@ -15,12 +15,17 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import difflib
 import importlib
 from importlib import metadata
+import logging
 import pathlib
 import threading
 from typing import Protocol, TYPE_CHECKING, TypeVar
 
+from cta import log
+
 if TYPE_CHECKING:
     from cta import models
+
+_log = log.get_logger(__name__)
 
 ENTRY_POINT_GROUP = "cta.plugins"
 
@@ -42,10 +47,28 @@ def load_entry_points() -> None:
     _loading.active = True
     try:
         for entry_point in metadata.entry_points(group=ENTRY_POINT_GROUP):
-            entry_point.load()
+            with _log.debug_span(
+                "plugins.load",
+                "plugin %s",
+                entry_point.name,
+                module=entry_point.value,
+                package=_package(entry_point),
+            ):
+                entry_point.load()
         _entry_points_loaded = True
     finally:
         _loading.active = False
+
+
+def _package(entry_point: metadata.EntryPoint) -> str | None:
+    """Returns the name and version of the package with this plugin."""
+    if entry_point.dist is None or not _log.is_enabled(logging.DEBUG):
+        return None
+    try:
+        package = entry_point.dist.metadata
+        return f"{package.get('Name')} {package.get('Version')}"
+    except Exception:
+        return None
 
 
 class Registry(Mapping[str, T]):
@@ -133,6 +156,24 @@ class Registry(Mapping[str, T]):
         self.load()
         return self._aliases.get(name, name)
 
+    def third_party(self) -> dict[str, str]:
+        """Returns the module of each plugin that is not part of CTA.
+
+        Returns:
+            Plugin name -> module, with a note if it replaces a built-in.
+        """
+        self.load()
+        modules: dict[str, str] = {}
+        for name, item in self._items.items():
+            module = str(getattr(item, "__module__", ""))
+            if module.partition(".")[0] != "cta":
+                is_replaced = any(
+                    name in layer for layer in self._items.maps[1:]
+                )
+                note = " (replaces the built-in)" if is_replaced else ""
+                modules[name] = f"{module}{note}"
+        return modules
+
     def suggest(self, name: str) -> str | None:
         """Returns the registered name or alias closest to ``name``.
 
@@ -207,7 +248,8 @@ class TraceAdapter(Protocol):
         """Converts an artifact's trace files into Parquet tables.
 
         Warn about the trace with ``cta.ingest.cache.warn``, which repeats the
-        warning when the tables are read from the cache.
+        warning when the tables are read from the cache. ``cache.note`` and
+        ``cache.debug_note`` do the same for log records.
 
         Args:
             artifact: The trace files to read.

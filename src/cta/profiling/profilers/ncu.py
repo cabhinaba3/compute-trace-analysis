@@ -3,26 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import os
-import shutil
 
 from cta import plugins
 from cta.profiling import base
-
-
-def _find_ncu(ctx: base.ProfilerContext) -> str:
-    """Returns the ``ncu`` executable path or raises ``RuntimeError``."""
-    exe = (
-        ctx.options.get("executable")
-        or shutil.which("ncu")
-        or os.environ.get("NCU_PATH")
-    )
-    if not exe:
-        raise RuntimeError(
-            "Cannot run 'ncu' profiler: 'ncu' executable not found on PATH "
-            "(set NCU_PATH or pass --opt executable=/path/to/ncu)."
-        )
-    return str(exe)
 
 
 @plugins.register_profiler("ncu")
@@ -42,13 +25,21 @@ class NcuProfiler:
     name = "ncu"
     version = "1.0"
     modes = ("subprocess",)
+    option_names = (
+        "set",
+        "csv",
+        "kernel_name",
+        "launch_skip",
+        "launch_count",
+        "executable",
+    )
     description = "NVIDIA Nsight Compute kernel profiler (ncu)"
 
     def build_command(
         self, command: Sequence[str], ctx: base.ProfilerContext
     ) -> list[str]:
         """Builds the ``ncu`` command wrapping ``command``."""
-        ncu_exe = _find_ncu(ctx)
+        ncu_exe = base.find_tool("ncu", "ncu", ctx.options, "NCU_PATH")
         metric_set = str(ctx.options.get("set", "full"))
         cmd = [ncu_exe, "--set", metric_set]
         if ctx.options.get("csv"):

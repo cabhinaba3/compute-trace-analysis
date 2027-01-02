@@ -7,10 +7,14 @@ import pathlib
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
 from cta import plugins
 from cta.analysis import stats
 from cta.analysis import step_slicing
+from cta.aspects import trials as aspect_trials
+
+_log = log.get_logger(__name__)
 
 
 @plugins.register_aspect(
@@ -67,7 +71,8 @@ class LatencyAspect(plugins.Aspect):
                 "cuda_runtime_ms": [],
             }
             skipped_steps: list[int] = []
-            for table_paths in tables[group.group_id]:
+            without_steps: list[int] = []
+            for index, table_paths in enumerate(tables[group.group_id]):
                 steps_raw, kernels_raw, runtime_calls = (
                     step_slicing.pick_timeline_tables(table_paths)
                 )
@@ -75,6 +80,7 @@ class LatencyAspect(plugins.Aspect):
                     steps_raw, kernels_raw, config
                 )
                 if steps.is_empty():
+                    without_steps.append(index)
                     continue
                 step_ms = (
                     steps["duration_ns"].to_numpy().astype(np.float64) / 1e6
@@ -120,6 +126,7 @@ class LatencyAspect(plugins.Aspect):
                     step_slicing.skipped_warmup_steps(steps_raw, config)
                 )
             trials.append(metric_values)
+            aspect_trials.log_skipped(_log, group, without_steps, "no steps")
             if skipped_steps:
                 scalars[group.label] = {
                     "runs": float(len(skipped_steps)),

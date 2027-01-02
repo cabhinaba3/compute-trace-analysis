@@ -6,20 +6,30 @@ view of a trace slices warm-up and step limits the same way.
 
 from __future__ import annotations
 
+import collections
+from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
+import logging
 import pathlib
-import warnings
 
 import numpy as np
 import polars as pl
 
+from cta import log
 from cta import models
+from cta import table_schemas
 from cta.analysis import intervals
 from cta.ingest import cache
 
+_log = log.get_logger(__name__)
+
 # Formats whose adapters write a ``<format>.steps`` table, in the order
-# ``pick_timeline_tables`` tries them.
+# ``first_format`` tries them.
 TIMELINE_FORMATS = ("nsys", "kineto", "jax", "trtexec_timing", "cta")
+
+# The tables that the rank, device and step options apply to.
+_STEP_LIMITED_TABLES = ("steps", "kernels", "network_ops")
+_LIMITED_TABLES = (*_STEP_LIMITED_TABLES, "cpu_functions")
 
 
 def _step_windows(steps: pl.DataFrame) -> pl.DataFrame:
@@ -132,6 +142,25 @@ def _number_steps(steps: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def steps_on_longest_rank(
+    steps: pl.DataFrame, config: models.AnalysisConfig
+) -> int:
+    """Returns the most steps that a requested rank has.
+
+    Args:
+        steps: The whole step table.
+        config: Rank options.
+
+    Returns:
+        The number of steps; 0 when the requested ranks have none.
+    """
+    if config.ranks is not None:
+        steps = steps.filter(pl.col("rank").is_in(list(config.ranks)))
+    if steps.is_empty():
+        return 0
+    return int(_number_steps(steps)["_i"].to_numpy().max())
+
+
 def skipped_warmup_steps(
     steps: pl.DataFrame, config: models.AnalysisConfig
 ) -> int:
@@ -145,12 +174,9 @@ def skipped_warmup_steps(
         ``config.warmup_steps``; 0 when no rank has more steps than that,
         because then nothing is skipped.
     """
-    if config.ranks is not None:
-        steps = steps.filter(pl.col("rank").is_in(list(config.ranks)))
-    if config.warmup_steps <= 0 or steps.is_empty():
+    if config.warmup_steps <= 0:
         return 0
-    steps_on_longest_rank = int(_number_steps(steps)["_i"].to_numpy().max())
-    if steps_on_longest_rank <= config.warmup_steps:
+    if steps_on_longest_rank(steps, config) <= config.warmup_steps:
         return 0
     return config.warmup_steps
 
@@ -173,16 +199,9 @@ def _slice_steps_and_kernels_impl(
     if steps.is_empty():
         return steps, kernels
     steps = _number_steps(steps)
-    steps_on_longest_rank = int(steps["_i"].to_numpy().max())
     warmup_steps = max(config.warmup_steps, 0)
-    if steps_on_longest_rank <= warmup_steps:
-        warnings.warn(
-            f"--warmup-steps={config.warmup_steps} but a rank has at most "
-            f"{steps_on_longest_rank} step(s) "
-            "(no NVTX step markers?); nothing was skipped.",
-            RuntimeWarning,
-            stacklevel=3,
-        )
+    if int(steps["_i"].to_numpy().max()) <= warmup_steps:
+        # The engine warns about this, once per step table.
         warmup_steps = 0
     is_kept = pl.col("_i") > warmup_steps
     if config.max_steps is not None:
@@ -287,7 +306,7 @@ def gpu_metrics_in_steps(
 
 
 def _read_if_present(
-    table_paths: dict[str, pathlib.Path], key: str
+    table_paths: Mapping[str, pathlib.Path], key: str
 ) -> pl.DataFrame:
     """Reads the ``key`` table, or returns an empty frame when it is absent."""
     if key in table_paths:
@@ -295,17 +314,289 @@ def _read_if_present(
     return pl.DataFrame()
 
 
+def first_format(
+    table_paths: Mapping[str, pathlib.Path], table: str
+) -> str | None:
+    """Returns the format whose table is used when several have it.
+
+    Args:
+        table_paths: Mapping of table key to Parquet path for one trial.
+        table: Bare name of a timeline table, such as ``kernels``.
+
+    Returns:
+        The first of ``TIMELINE_FORMATS`` with the table, or None.
+    """
+    for trace_format in TIMELINE_FORMATS:
+        if f"{trace_format}.{table}" in table_paths:
+            return trace_format
+    return None
+
+
 def pick_timeline_tables(
     table_paths: dict[str, pathlib.Path],
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Reads the step, kernel and runtime tables of one trial."""
-    for trace_format in TIMELINE_FORMATS:
-        if f"{trace_format}.steps" in table_paths:
-            steps = cache.read_table(table_paths[f"{trace_format}.steps"])
-            kernels = _read_if_present(table_paths, f"{trace_format}.kernels")
-            runtime = _read_if_present(table_paths, f"{trace_format}.runtime")
-            return steps, kernels, runtime
-    raise KeyError("No timeline steps table found in bundle")
+    trace_format = first_format(table_paths, "steps")
+    if trace_format is None:
+        raise KeyError("No timeline steps table found in bundle")
+    steps = cache.read_table(table_paths[f"{trace_format}.steps"])
+    kernels = _read_if_present(table_paths, f"{trace_format}.kernels")
+    runtime = _read_if_present(table_paths, f"{trace_format}.runtime")
+    return steps, kernels, runtime
+
+
+def _limit_table(
+    name: str,
+    table_paths: Mapping[str, pathlib.Path],
+    config: models.AnalysisConfig,
+    needed: set[str],
+) -> tuple[pl.DataFrame, pl.DataFrame] | None:
+    """Limits a table of one trial the way the aspects will.
+
+    The open table session keeps the table and the slice, so the aspects
+    don't read or slice it again.
+
+    Returns:
+        All rows and those that are left; None if the trial has no such table.
+    """
+    trace_format = first_format(table_paths, name)
+    if trace_format is None:
+        return None
+    rows = cache.read_table(table_paths[f"{trace_format}.{name}"])
+    if name == "cpu_functions":
+        if config.ranks is None or "rank" not in rows.columns:
+            return rows, rows
+        return rows, rows.filter(pl.col("rank").is_in(list(config.ranks)))
+    steps_path = table_paths.get(f"{trace_format}.steps")
+    steps = cache.read_table(steps_path) if steps_path else None
+    if name == "network_ops":
+        return rows, slice_network_ops(steps, rows, config)
+    if steps is None:
+        steps = pl.DataFrame(schema=table_schemas.STEPS)
+    kernels = pl.DataFrame()
+    if "kernels" in needed:
+        kernels = _read_if_present(table_paths, f"{trace_format}.kernels")
+    left = slice_steps_and_kernels(steps, kernels, config)
+    return rows, left[0] if name == "steps" else left[1]
+
+
+def _ids(rows: pl.DataFrame, column: str) -> set[int]:
+    return set(rows[column].drop_nulls().unique().to_list())
+
+
+def _ranks_and_devices(
+    table_paths: Mapping[str, pathlib.Path],
+    config: models.AnalysisConfig,
+    needed: set[str],
+) -> dict[str, set[int]]:
+    """Returns the ranks of one trial, and the devices of the requested ranks.
+
+    Returns:
+        The numbers by option name, without the options that don't apply: no
+        table has the column, the tables have no rows that could have a rank,
+        or the trial has none of the requested ranks.
+    """
+    found: dict[str, set[int]] = {}
+    for name in _LIMITED_TABLES:
+        trace_format = first_format(table_paths, name)
+        if name not in needed or trace_format is None:
+            continue
+        rows = cache.read_table(table_paths[f"{trace_format}.{name}"])
+        if config.ranks is not None and "rank" in rows.columns:
+            found.setdefault("ranks", set()).update(_ids(rows, "rank"))
+            rows = rows.filter(pl.col("rank").is_in(list(config.ranks)))
+        if config.devices is not None and "device" in rows.columns:
+            found.setdefault("devices", set()).update(_ids(rows, "device"))
+    if not found.get("ranks", True):
+        # Without rows, no rank could be found.
+        del found["ranks"]
+    elif "ranks" in found and found["ranks"].isdisjoint(config.ranks or ()):
+        found.pop("devices", None)
+    return found
+
+
+def _as_ranges(numbers: Iterable[int]) -> str:
+    """Formats numbers like ``0-3, 7``."""
+    ranges: list[list[int]] = []
+    for number in sorted(numbers):
+        if ranges and number == ranges[-1][1] + 1:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    return ", ".join(
+        str(first) if first == last else f"{first}-{last}"
+        for first, last in ranges
+    )
+
+
+def _trials_label(group: models.TrialGroup, trials: Sequence[int]) -> str:
+    """Names a group, and which of its trials if it is not all of them."""
+    if len(trials) == len(group.trials):
+        return group.label
+    return f"{group.label} #{_as_ranges(trials)}"
+
+
+def warn_about_ignored_warmup(
+    groups: Sequence[models.TrialGroup],
+    tables: Mapping[str, Sequence[Mapping[str, pathlib.Path]]],
+    config: models.AnalysisConfig,
+) -> None:
+    """Warns about traces with too few steps to skip the warm-up.
+
+    Aspects and plots slice the same table many times, so they don't warn.
+
+    Args:
+        groups: The groups of the run.
+        tables: Per group id, one mapping of table key to Parquet path per
+            trial.
+        config: Rank and step options.
+    """
+    if config.warmup_steps <= 0:
+        return
+    for group in groups:
+        trials_by_steps: dict[tuple[str, int], list[int]] = {}
+        for index, table_paths in enumerate(tables[group.group_id]):
+            used = (first_format(table_paths, n) for n in _STEP_LIMITED_TABLES)
+            for trace_format in dict.fromkeys(used):
+                path = table_paths.get(f"{trace_format}.steps")
+                if trace_format is None or path is None:
+                    continue
+                longest = steps_on_longest_rank(cache.read_table(path), config)
+                if 0 < longest <= config.warmup_steps:
+                    trials_by_steps.setdefault(
+                        (trace_format, longest), []
+                    ).append(index)
+        for (trace_format, longest), trials in trials_by_steps.items():
+            log.warn(
+                "slice.warmup_ignored",
+                "%s: --warmup-steps=%d but a rank has at most %d step(s) "
+                "(no NVTX step markers?); nothing was skipped.",
+                _trials_label(group, trials),
+                config.warmup_steps,
+                longest,
+                group=group.label,
+                trials=trials,
+                format=trace_format,
+                warmup_steps=config.warmup_steps,
+                steps_on_longest_rank=longest,
+            )
+
+
+def warn_about_missing(
+    groups: Sequence[models.TrialGroup],
+    tables: Mapping[str, Sequence[Mapping[str, pathlib.Path]]],
+    config: models.AnalysisConfig,
+    needed: set[str],
+) -> None:
+    """Warns about requested ranks and devices that a trace has no data for.
+
+    Their metrics are 0, which looks like a result. Call it like
+    :func:`log_limits`.
+
+    Args:
+        groups: The groups of the run.
+        tables: Per group id, one mapping of table key to Parquet path per
+            trial.
+        config: Rank and device options; without them, nothing is read.
+        needed: Bare names of the tables that the aspects of the run need.
+    """
+    requested = {"ranks": config.ranks, "devices": config.devices}
+    if not any(requested.values()):
+        return
+    for group in groups:
+        trials_by_gap: dict[
+            tuple[str, tuple[int, ...], tuple[int, ...]], list[int]
+        ] = {}
+        for index, table_paths in enumerate(tables[group.group_id]):
+            found = _ranks_and_devices(table_paths, config, needed)
+            for option, present in found.items():
+                absent = sorted(set(requested[option] or ()) - present)
+                if absent:
+                    shown = sorted(number for number in present if number >= 0)
+                    gap = (option, tuple(absent), tuple(shown))
+                    trials_by_gap.setdefault(gap, []).append(index)
+        for (option, missing, others), trials in trials_by_gap.items():
+            within_ranks = option == "devices" and config.ranks is not None
+            log.warn(
+                "slice.missing",
+                "%s: --%s asks for %s, but %s %s",
+                _trials_label(group, trials),
+                option,
+                _as_ranges(missing),
+                "the requested ranks have" if within_ranks else "the trace has",
+                _as_ranges(others) or "none",
+                group=group.label,
+                option=option,
+                missing=missing,
+                present=others,
+                trials=trials,
+            )
+
+
+def log_limits(
+    groups: Sequence[models.TrialGroup],
+    tables: Mapping[str, Sequence[Mapping[str, pathlib.Path]]],
+    config: models.AnalysisConfig,
+    needed: set[str],
+) -> None:
+    """Logs what the rank, device and step options leave of each group.
+
+    Call it in a table session, before the aspects run. It only reads tables
+    that they read too.
+
+    Args:
+        groups: The groups of the run.
+        tables: Per group id, one mapping of table key to Parquet path per
+            trial.
+        config: Rank, device and step options; without any, nothing is logged.
+        needed: Bare names of the tables that the aspects of the run need.
+    """
+    limits = {
+        "ranks": config.ranks,
+        "devices": config.devices,
+        "warmup_steps": config.warmup_steps or None,
+        "max_steps": config.max_steps,
+    }
+    given = [name for name, value in limits.items() if value is not None]
+    if not given or not _log.is_enabled(logging.INFO):
+        return
+    names = [name for name in _LIMITED_TABLES if name in needed]
+    if not names:
+        _log.warning(
+            "slice.not_applied",
+            "no aspect of this run uses a table that these options apply to",
+            options=given,
+        )
+        return
+    for group in groups:
+        before: collections.Counter[str] = collections.Counter()
+        after: collections.Counter[str] = collections.Counter()
+        for trial, table_paths in enumerate(tables[group.group_id]):
+            for name in names:
+                limited = _limit_table(name, table_paths, config, needed)
+                if limited is None:
+                    continue
+                rows, left = limited
+                before[name] += rows.height
+                after[name] += left.height
+                _log.debug(
+                    "slice.table",
+                    "rows of a table that these options leave",
+                    group=group.label,
+                    trial=trial,
+                    table=name,
+                    rows_before=rows.height,
+                    rows_after=left.height,
+                )
+        if not before:
+            continue
+        _log.info(
+            "slice.done",
+            "rows that the rank, device and step options leave",
+            group=group.label,
+            table_rows_before=dict(before),
+            table_rows_after=dict(after),
+        )
 
 
 def step_of(times_ns: np.ndarray, steps: pl.DataFrame | None) -> np.ndarray:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from rich import table
 import typer
 
+from cta.cli import options
 from cta.cli import output
 
 
@@ -55,4 +56,4 @@ def list_command() -> None:
 
 def register(app: typer.Typer) -> None:
     """Adds ``cta list`` to the application."""
-    app.command("list")(list_command)
+    app.command("list")(options.logged(list_command))
