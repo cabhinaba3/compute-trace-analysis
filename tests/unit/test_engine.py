@@ -733,6 +733,51 @@ def test_reports_print_labels_that_look_like_patterns(
         assert text.count("1.5") == len(labels)
 
 
+@pytest.mark.parametrize(
+    ("labels", "field"),
+    [
+        (["module"], "module"),
+        (["x", "module"], "module"),
+        (["x", "module", "y"], "module"),
+        (["x", "y"], "x_count"),
+    ],
+)
+def test_entity_table_rejects_struct_field_collisions(
+    labels: list[str], field: str
+) -> None:
+    table = pl.DataFrame(
+        {"name": [{"name": "f", field: "m"}], "ms": [2.0], "calls": [3]}
+    )
+    with pytest.raises(ValueError, match=f"ambiguous columns.*{field}"):
+        stats.compare_entity_tables(
+            labels,
+            [table] * len(labels),
+            key_column="name",
+            value_column="ms",
+            count_column="calls",
+        )
+
+
+def test_entity_table_allows_unambiguous_struct_fields() -> None:
+    table = pl.DataFrame({"name": [{"name": "f", "module": "m"}], "ms": [2.0]})
+    diff = stats.compare_entity_tables(
+        ["x", "y"],
+        [table, table],
+        key_column="name",
+        value_column="ms",
+    ).unnest("name")
+    assert diff.columns == [
+        "name",
+        "module",
+        "x",
+        "y",
+        "delta",
+        "delta_pct",
+        "speedup",
+    ]
+    assert diff.row(0) == ("f", "m", 2.0, 2.0, 0.0, 0.0, 1.0)
+
+
 def test_compare_entity_tables_survives_an_empty_untyped_group() -> None:
     # For example, a capture without OS-runtime rows.
     empty = pl.DataFrame({"name": [], "duration_ms": [], "calls": []})

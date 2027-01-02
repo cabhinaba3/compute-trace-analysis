@@ -489,7 +489,12 @@ def compare_entity_tables(
             as ``"delta"`` with two groups.
     """
     added = {1: ["share_pct"], 2: ["delta", "delta_pct", "speedup"]}
-    names = [key_column, *group_labels, *added.get(len(group_labels), [])]
+    key_columns = {key_column}
+    for entities in group_tables:
+        dtype = entities.schema.get(key_column)
+        if isinstance(dtype, pl.Struct):
+            key_columns.update(field.name for field in dtype.fields)
+    names = [*key_columns, *group_labels, *added.get(len(group_labels), [])]
     if count_column:
         names += [f"{label}_count" for label in group_labels]
     _reject_repeated_columns(group_labels, names)

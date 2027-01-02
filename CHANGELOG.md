@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `cta analyze` and `cta compare` crashed with a Polars error when a run in the CPU report had the label `module`. That is now an error that asks for another label, as for other labels that name a result column (#167).
+
 ## 0.3.0 - 2027-01-02
 
 Every command can now show or log what it did with your traces, with `-v` and `--log-file`. Mistakes in options and manifests that CTA used to ignore now give a warning or an error, so a manifest that worked with 0.2 can be refused.
